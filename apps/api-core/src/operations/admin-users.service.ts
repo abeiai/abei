@@ -1,3 +1,5 @@
+import { checkoutStatus } from "../payment/payment-checkout.js";
+import type { PaymentProduct } from "../payment/payment-channel.types.js";
 import { randomUUID } from "node:crypto";
 import { HttpStatus, Injectable } from "@nestjs/common";
 import { getPrismaClient, type Prisma } from "@xueleai/database";
@@ -395,6 +397,7 @@ export class AdminUsersService {
     id: string;
     orderNo: string;
     provider: string;
+    product: PaymentProduct;
     amountCny: { toString(): string };
     credits: number;
     status: string;
@@ -411,7 +414,7 @@ export class AdminUsersService {
       amountCny: order.amountCny.toString(),
       credits: order.credits,
       status: order.status,
-      statusName: this.paymentStatusName(order.status),
+      statusName: checkoutStatus(order).statusName,
       providerTradeNo: order.providerTradeNo,
       paidAt: order.paidAt,
       createdAt: order.createdAt,
@@ -480,18 +483,6 @@ export class AdminUsersService {
 
   private statusName(status: string) {
     return status === "ACTIVE" ? "正常" : "已禁用";
-  }
-
-  private paymentStatusName(status: string) {
-    const names: Record<string, string> = {
-      CREATED: "已创建",
-      PAYING: "支付中",
-      PAID: "已支付",
-      CLOSED: "已关闭",
-      FAILED: "支付失败"
-    };
-
-    return names[status] ?? status;
   }
 
   private ledgerTypeName(type: string) {

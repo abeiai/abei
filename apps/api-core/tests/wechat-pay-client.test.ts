@@ -4,6 +4,7 @@ import test from "node:test";
 
 import { WechatPayClient } from "../src/payment/wechat-pay.client.js";
 import type { PaymentConfigService } from "../src/payment/payment-config.service.js";
+import { signRsaSha256 } from "../src/payment/payment-crypto.js";
 
 async function withMockedWechatNativeOrder(gatewayUrl: string | undefined) {
   const { privateKey, publicKey } = generateKeyPairSync("rsa", {
@@ -44,9 +45,13 @@ async function withMockedWechatNativeOrder(gatewayUrl: string | undefined) {
     requestedUrls.push(String(input));
     authorizationHeaders.push(new Headers(init?.headers).get("authorization") ?? "");
 
-    return new Response(JSON.stringify({ code_url: "weixin://wxpay/unit" }), {
+    const body = JSON.stringify({ code_url: "weixin://wxpay/unit" });
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    return new Response(body, {
       headers: {
-        "Content-Type": "application/json"
+        "Content-Type": "application/json", "Wechatpay-Serial": "PUB_KEY_ID_UNIT",
+        "Wechatpay-Nonce": "fixture", "Wechatpay-Timestamp": timestamp,
+        "Wechatpay-Signature": signRsaSha256(`${timestamp}\nfixture\n${body}\n`, privateKey)
       },
       status: 200
     });

@@ -35,6 +35,7 @@ export interface ChannelQueryResult {
   paidAt: Date | null;
   paid: boolean;
   closed: boolean;
+  notFound?: boolean;
   amountCny: string | null;
   raw: Prisma.InputJsonValue;
 }

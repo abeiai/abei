@@ -1,4 +1,4 @@
-import { IsIn, IsOptional, IsString } from "class-validator";
+import { IsIn, IsInt, IsOptional, IsString, Matches, MaxLength, Min } from "class-validator";
 
 export class CreatePaymentOrderDto {
   @IsIn(["ALIPAY", "WECHAT_PAY"])
@@ -6,6 +6,20 @@ export class CreatePaymentOrderDto {
 
   @IsString()
   packageCode!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  previousOrderId?: string;
+
+  @IsOptional()
+  @Matches(/^\d{1,8}(?:\.\d{1,2})?$/)
+  expectedAmountCny?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  expectedCredits?: number;
 
   @IsOptional()
   @IsIn(["DESKTOP_WEB", "MOBILE_WEB", "WECHAT_BROWSER"])

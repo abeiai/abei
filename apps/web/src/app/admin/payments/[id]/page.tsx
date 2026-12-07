@@ -1,6 +1,7 @@
 import Link from "next/link";
 import type { ReactNode } from "react";
-import { ArrowLeft, RefreshCcw, ShieldCheck } from "lucide-react";
+import { ArrowLeft } from "lucide-react";
+import { PaymentOrderCheck } from "@/components/admin/payment-order-check";
 
 import { AdminShell } from "@/components/shell/admin-shell";
 import { Badge } from "@/components/ui/badge";
@@ -12,8 +13,6 @@ import { getAdminOperationLogs } from "@/lib/operation-logs-api";
 import {
   getAdminPaymentOrder,
   getPaymentNotifyLogs,
-  supplementPaymentOrderAction,
-  syncPaymentOrderAction,
   type PaymentNotifyLog
 } from "@/lib/payment-admin-api";
 
@@ -27,11 +26,11 @@ interface PageProps {
 
 function formatDate(value: string | null) {
   if (!value) {
-    return "未完成";
+    return "—";
   }
 
   return new Date(value).toLocaleString("zh-CN", {
-    hour12: false
+    timeZone: "Asia/Shanghai", hour12: false
   });
 }
 
@@ -66,7 +65,7 @@ export default async function AdminPaymentDetailPage({ params }: PageProps) {
     <AdminShell
       active="/admin/payments"
       title="支付订单详情"
-      description="查看订单、渠道返回数据、回调日志和补单处理结果。"
+      description="查看支付渠道返回的状态和回调记录。"
     >
       <div className="flex flex-col gap-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -76,34 +75,20 @@ export default async function AdminPaymentDetailPage({ params }: PageProps) {
               返回订单列表
             </Link>
           </Button>
-          <div className="flex flex-wrap gap-2">
-            <form action={syncPaymentOrderAction}>
-              <input name="id" type="hidden" value={order.id} />
-              <Button variant="outline" type="submit">
-                <RefreshCcw data-icon="inline-start" />
-                同步渠道状态
-              </Button>
-            </form>
-            <form action={supplementPaymentOrderAction}>
-              <input name="id" type="hidden" value={order.id} />
-              <Button variant="outline" type="submit">
-                <ShieldCheck data-icon="inline-start" />
-                手动补单
-              </Button>
-            </form>
-          </div>
+          {(order.status === "PAYING" || order.status === "CREATED") && <PaymentOrderCheck id={order.id} />}
         </div>
 
         <Card>
           <CardHeader>
             <CardTitle>订单信息</CardTitle>
-            <CardDescription>补单前必须以支付渠道查询结果为准。</CardDescription>
+            <CardDescription>核对时，渠道已确认的付款会自动入账。</CardDescription>
           </CardHeader>
           <CardContent>
             <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
               <Info label="订单号" value={order.orderNo} mono />
               <Info label="渠道" value={order.providerName} />
               <Info label="状态" value={<Badge variant={statusVariant(order.status)}>{order.statusName}</Badge>} />
+              {order.channelMessage && <Info label="最近查单结果" value={order.channelMessage} />}
               <Info label="金额" value={`¥${order.amountCny}`} />
               <Info label="点数" value={`${order.credits.toLocaleString("zh-CN")} 点`} />
               <Info label="渠道流水号" value={order.providerTradeNo ?? "未返回"} mono />

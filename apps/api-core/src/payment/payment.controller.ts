@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Inject, Param, Post, Query, Req, Res } from "@nestjs/common";
+import { Body, Controller, Get, Header, HttpCode, Inject, Param, Post, Query, Req, Res, UseInterceptors, type NestInterceptor } from "@nestjs/common";
+import { map } from "rxjs";
 import { AuthService } from "../auth/auth.service.js";
 import { AppException } from "../common/app-exception.js";
 import { successResponse } from "../common/api-response.js";
@@ -7,6 +8,11 @@ import { ProfileContextService } from "../profiles/profile-context.service.js";
 import { CreatePaymentOrderDto } from "./dto/create-payment-order.dto.js";
 import { PaymentService, type PaymentProvider } from "./payment.service.js";
 import { WechatOAuthService } from "./wechat-oauth.service.js";
+
+// Only the provider-facing HTTP acknowledgement uses Alipay's plain-text protocol.
+const alipayAcknowledgement: NestInterceptor = {
+  intercept: (_context, next) => next.handle().pipe(map(() => "success"))
+};
 
 @Controller("payment")
 export class PaymentController {
@@ -51,11 +57,15 @@ export class PaymentController {
   }
 
   @Post("alipay/notify")
+  @HttpCode(200)
+  @Header("Content-Type", "text/plain; charset=utf-8")
+  @UseInterceptors(alipayAcknowledgement)
   async alipayNotify(@Body() body: Record<string, unknown>, @Req() request: HeaderRequestLike) {
     return successResponse(await this.paymentService.handleAlipayNotify(body, request.headers));
   }
 
   @Post("wechat/notify")
+  @HttpCode(204)
   async wechatNotify(@Body() body: Record<string, unknown>, @Req() request: HeaderRequestLike) {
     return successResponse(await this.paymentService.handleWechatNotify(body, request));
   }

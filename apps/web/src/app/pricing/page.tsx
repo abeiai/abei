@@ -8,17 +8,13 @@ import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import QRCode from "qrcode";
 import {
-  CheckCircle2,
   Coins,
   CreditCard,
-  QrCode,
   WalletCards,
   X
 } from "lucide-react";
 
 import { PaymentOrderForm } from "@/components/billing/payment-order-form";
-import { PaymentPoller } from "@/components/billing/payment-poller";
-import { WechatJsapiLauncher } from "@/components/billing/wechat-jsapi-launcher";
 import { MarkdownContent } from "@/components/markdown/markdown-content";
 import { PublicShell } from "@/components/shell/public-shell";
 import { Badge } from "@/components/ui/badge";
@@ -50,6 +46,7 @@ type PricingSearchParams = {
   order?: string;
   package?: string;
   paid?: string;
+  review?: string;
   recharge?: string;
 };
 
@@ -75,13 +72,8 @@ function findProductForOrder(products: RechargeProduct[], order: PaymentOrder | 
       isEnabled: true, pricePer100Credits: snapshot.credits > 0 ? (Number(snapshot.amountCny) * 100 / snapshot.credits).toFixed(2) : null
     });
   }
-  return (
-    products.find((product) => product.code === packageCode) ??
-    (order
-      ? products.find((product) => product.credits === order.credits && product.amountCny === order.amountCny)
-      : null) ??
-    null
-  );
+  return (order ? products.find(product => product.id === order.rechargeProductId)
+    : products.find(product => product.code === packageCode)) ?? null;
 }
 
 export default async function PricingPage({
@@ -94,7 +86,7 @@ export default async function PricingPage({
   const [rechargeProducts, user, membershipPlans] = await Promise.all([
     getRechargeProducts().catch(() => []),
     getOptionalCurrentUser(),
-    getMembershipPlans()
+    getMembershipPlans().catch(() => [])
   ]);
   const loginNext = searchTarget(params);
 
@@ -105,9 +97,13 @@ export default async function PricingPage({
   if (user && wantsPurchaseModal) await requireAccountProfile(loginNext);
 
   const currentOrder = user && params.order ? await getPaymentOrder(params.order).catch(() => null) : null;
-  const selectedProduct = findProductForOrder([...rechargeProducts, ...membershipPlans.flatMap((plan) => plan.prices.filter((price) => price.isEnabled).map((price) => membershipProduct(plan, price)))], currentOrder, params.package);
+  const catalogue = [...rechargeProducts, ...membershipPlans.flatMap(plan => plan.prices
+    .filter(price => plan.isEnabled && price.isEnabled).map(price => membershipProduct(plan, price)))];
+  const missingOrderHref = params.order && !currentOrder ? searchTarget({ order: params.order }) : null;
+  const selectedProduct = missingOrderHref ? null : findProductForOrder(catalogue, currentOrder, params.package);
+  const offer = catalogue.find(item => item.code === selectedProduct?.code && item.isEnabled) ?? null;
   const [membership, wallet] = user
-    ? await Promise.all([getMyMembership(), getWallet().catch(() => null)])
+    ? await Promise.all([getMyMembership().catch(() => null), getWallet().catch(() => null)])
     : [null, null];
   const membershipStartsAt = membership ? membershipNextStart(membership) : null;
   const membershipTerm = selectedProduct?.billingMode === "SUBSCRIPTION"
@@ -119,35 +115,22 @@ export default async function PricingPage({
     : null;
   const requestHeaders = wantsPurchaseModal ? await headers() : null;
   const availableProducts =
-    wantsPurchaseModal && selectedProduct ? await getAvailablePaymentProducts().catch(() => []) : [];
+    wantsPurchaseModal && offer ? await getAvailablePaymentProducts().catch(() => []) : [];
   const pendingPayment = isPendingPaymentStatus(currentOrder?.status);
   const qrPayload =
-    currentOrder?.paymentMode === "REAL" && pendingPayment
+    currentOrder?.action === "QR_CODE" && currentOrder.paymentMode === "REAL" && pendingPayment && !currentOrder.checkoutExpired
       ? currentOrder.qrCodeUrl ?? currentOrder.paymentUrl
       : null;
   const qrCodeDataUrl = qrPayload
     ? await QRCode.toDataURL(qrPayload, {
         errorCorrectionLevel: "M",
-        margin: 1,
+        margin: 4,
         width: 180
       })
     : null;
   const initialScene = requestHeaders ? detectPaymentScene(requestHeaders.get("user-agent")) : "DESKTOP_WEB";
-  const pollerSuccessHref = currentOrder
-    ? searchTarget({
-        package: selectedProduct?.code ?? params.package,
-        order: currentOrder.id,
-        paid: "1"
-      })
-    : "/pricing";
-
   return (
     <PublicShell>
-      <PaymentPoller
-        enabled={Boolean(currentOrder && currentOrder.paymentMode === "REAL" && pendingPayment)}
-        orderId={currentOrder?.id ?? null}
-        successHref={pollerSuccessHref}
-      />
       <section className="flex w-full flex-col gap-10 px-5 py-12 md:py-16">
         <div className="flex flex-col gap-9">
           <div className="flex flex-col items-center gap-6 text-center">
@@ -196,13 +179,17 @@ export default async function PricingPage({
 
       {wantsPurchaseModal ? (
         <PricingPurchaseModal
+          missingOrderHref={missingOrderHref}
+          offer={offer}
+          quoteChanged={params.review === "1" || Boolean(currentOrder && offer && (
+            Number(currentOrder.amountCny) !== Number(offer.amountCny) || currentOrder.credits !== offer.credits ||
+            (currentOrder.membershipSnapshot && selectedProduct?.benefitsMarkdown !== offer.benefitsMarkdown)))}
           membershipEndsAt={membershipEndsAt}
           membershipTerm={membershipTerm}
           availableProducts={availableProducts}
           currentOrder={currentOrder}
           error={params.error}
           initialScene={initialScene}
-          paid={params.paid}
           product={selectedProduct}
           qrCodeDataUrl={qrCodeDataUrl}
         />
@@ -278,30 +265,33 @@ function PricingProductCard({
 }
 
 function PricingPurchaseModal({
+  missingOrderHref,
+  offer,
+  quoteChanged,
   membershipEndsAt,
   membershipTerm,
   availableProducts,
   currentOrder,
   error,
   initialScene,
-  paid,
   product,
   qrCodeDataUrl
 }: {
+  missingOrderHref: string | null;
+  offer: RechargeProduct | null;
+  quoteChanged: boolean;
   membershipEndsAt: string | null;
   membershipTerm: MembershipTerm | null;
   availableProducts: Awaited<ReturnType<typeof getAvailablePaymentProducts>>;
   currentOrder: PaymentOrder | null;
   error?: string;
   initialScene: ReturnType<typeof detectPaymentScene>;
-  paid?: string;
   product: RechargeProduct | null;
   qrCodeDataUrl: string | null;
 }) {
-  const authorizeRedirect = product ? `/pricing?package=${encodeURIComponent(product.code)}` : "/pricing";
-  const authorizeUrl = `${process.env.PUBLIC_API_BASE_URL ?? "http://localhost:3322/api"}/payment/wechat/jsapi/authorize?redirect=${encodeURIComponent(authorizeRedirect)}`;
-  const pendingPayment = isPendingPaymentStatus(currentOrder?.status);
-
+  const authorizeRedirect = currentOrder ? `/pricing?order=${encodeURIComponent(currentOrder.id)}`
+    : product ? `/pricing?package=${encodeURIComponent(product.code)}` : "/pricing";
+  const authorizeUrl = `/api/payment/wechat/jsapi/authorize?redirect=${encodeURIComponent(authorizeRedirect)}`;
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-foreground/45 px-4 py-6 backdrop-blur-sm">
       <div className="max-h-[92vh] w-full max-w-5xl overflow-y-auto rounded-md border border-border bg-background shadow-2xl">
@@ -341,12 +331,12 @@ function PricingPurchaseModal({
                     <div className="mt-10 flex flex-col gap-3">
                       <div className="flex flex-wrap items-baseline gap-1">
                         <span className="text-lg font-semibold">¥</span>
-                        <span className="text-4xl font-semibold">{product.amountCny.replace(/\.00$/, "")}</span>
+                        <span className="text-4xl font-semibold">{(currentOrder?.amountCny ?? product.amountCny).replace(/\.00$/, "")}</span>
                         <span className="ml-1 text-sm text-primary-foreground/75">{membershipTerm ? `每${membershipPeriods[membershipTerm]}` : "/ 次充值"}</span>
                       </div>
                       <div className="flex items-center gap-2 text-lg font-semibold">
                         <Coins className="size-5" />
-                        {product.credits.toLocaleString("zh-CN")} 点
+                        {(currentOrder?.credits ?? product.credits).toLocaleString("zh-CN")} 点
                       </div>
                     </div>
                   </div>
@@ -375,93 +365,37 @@ function PricingPurchaseModal({
               <CardTitle>选择支付方式</CardTitle>
             </CardHeader>
             <CardContent className="flex flex-1 flex-col gap-6">
-              <PaymentOrderForm
+              {missingOrderHref ? <div className="space-y-3">
+                <p role="status" className="text-sm">暂时无法读取这笔订单，请重新查询付款结果。</p>
+                <Button asChild variant="outline"><a href={missingOrderHref}>重新查询原订单</a></Button>
+              </div> : product || currentOrder ? <PaymentOrderForm
+                key={currentOrder?.id ?? product?.code}
                 action={createPaymentOrderAction}
-                submitLabel="创建支付订单"
-                authorizeUrl={authorizeUrl}
-                initialScene={initialScene}
-                mode="buttons"
+                packageCode={offer?.code ?? ""}
+                amount={offer?.amountCny ?? currentOrder?.amountCny ?? ""}
+                credits={offer?.credits ?? currentOrder?.credits ?? 0}
+                quoteChanged={quoteChanged}
                 products={availableProducts}
-                rechargeOptions={product ? [product] : []}
-                returnPath="/pricing"
-                selectedPackageCode={product?.code}
-                selectedProvider={currentOrder?.provider ?? null}
-                showPackageOptions={false}
-              />
-
-              <div className="flex min-h-[320px] flex-1 flex-col items-center justify-center gap-4 rounded-md border border-dashed border-border bg-muted/20 p-5 text-center">
-                {currentOrder ? (
-                  <>
-                    {currentOrder.paymentMode === "UNCONFIGURED" && pendingPayment ? (
-                      <>
-                        <div className="xueleai-icon-tile flex size-[180px] items-center justify-center rounded-md">
-                          <QrCode className="size-20 text-muted-foreground" />
-                        </div>
-                        <p className="max-w-[220px] text-xs leading-5 text-muted-foreground">
-                          当前支付方式尚未正式接入，暂显示替代图标。
-                        </p>
-                      </>
-                    ) : null}
-
-                    {qrCodeDataUrl ? (
-                      <div className="flex flex-col items-center gap-3">
-                        <img alt="二维码" className="size-[180px]" src={qrCodeDataUrl} />
-                        <p className="max-w-[220px] text-center text-xs leading-5 text-muted-foreground">
-                          请扫码完成支付，页面会自动刷新订单状态。
-                        </p>
-                      </div>
-                    ) : null}
-
-                    {currentOrder.action === "REDIRECT" &&
-                    currentOrder.paymentMode === "REAL" &&
-                    pendingPayment &&
-                    currentOrder.paymentUrl ? (
-                      <Button asChild className="w-fit" variant="outline">
-                        <a href={currentOrder.paymentUrl} rel="noreferrer" target="_blank">
-                          打开支付页
-                        </a>
-                      </Button>
-                    ) : null}
-
-                    {currentOrder.action === "WECHAT_JSAPI" && pendingPayment && currentOrder.launchParams ? (
-                      <WechatJsapiLauncher params={currentOrder.launchParams} />
-                    ) : null}
-
-                    {error ? (
-                      <p className="max-w-[280px] text-sm leading-6 text-destructive">操作失败：{error}</p>
-                    ) : null}
-
-                    {paid ? (
-                      <p className="flex items-center gap-2 text-sm">
-                        <CheckCircle2 className="size-4" />
-                        支付成功，点数或会员权益已入账。
-                      </p>
-                    ) : null}
-
-                    {pendingPayment && currentOrder.paymentMode === "UNCONFIGURED" ? (
-                      <form action={mockPayOrderAction}>
-                        <input name="orderId" type="hidden" value={currentOrder.id} />
-                        <input name="orderNo" type="hidden" value={currentOrder.orderNo} />
-                        <input name="packageCode" type="hidden" value={product?.code ?? ""} />
-                        <input name="provider" type="hidden" value={currentOrder.provider} />
-                        <input name="returnPath" type="hidden" value="/pricing" />
-                        <Button type="submit" variant="outline">
-                          模拟支付成功回调
-                        </Button>
-                      </form>
-                    ) : null}
-                  </>
-                ) : (
-                  <>
-                    <div className="rounded-xl border border-dashed border-border bg-background p-6 text-sm text-muted-foreground">
-                      请选择支付方式。订单创建后，这里会展示二维码或替代图标。
-                    </div>
-                    {error ? (
-                      <p className="max-w-[280px] text-sm leading-6 text-destructive">操作失败：{error}</p>
-                    ) : null}
-                  </>
-                )}
-              </div>
+                initialScene={initialScene}
+                authorizeUrl={authorizeUrl}
+                qrCodeDataUrl={qrCodeDataUrl}
+                error={error}
+                order={currentOrder && {
+                  id: currentOrder.id, amountCny: currentOrder.amountCny, provider: currentOrder.provider, providerName: currentOrder.providerName,
+                  status: currentOrder.status, action: currentOrder.action, scene: currentOrder.scene,
+                  paymentMode: currentOrder.paymentMode, paymentUrl: currentOrder.paymentUrl, launchParams: currentOrder.launchParams,
+                  checkoutExpiresAt: currentOrder.checkoutExpiresAt, checkoutExpired: currentOrder.checkoutExpired,
+                  canRetryPreparation: currentOrder.canRetryPreparation
+                }}
+                mockForm={currentOrder?.mockPaymentAllowed && <form action={mockPayOrderAction}>
+                  <input name="orderId" type="hidden" value={currentOrder.id} />
+                  <input name="orderNo" type="hidden" value={currentOrder.orderNo} />
+                  <input name="packageCode" type="hidden" value={product?.code ?? ""} />
+                  <input name="provider" type="hidden" value={currentOrder.provider} />
+                  <input name="returnPath" type="hidden" value="/pricing" />
+                  <Button type="submit" variant="outline">模拟支付成功回调</Button>
+                </form>}
+              /> : <p role="status" className="text-sm text-muted-foreground">{error ?? "当前套餐不可购买"}</p>}
             </CardContent>
           </Card>
         </div>

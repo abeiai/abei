@@ -14,6 +14,7 @@ interface WechatOrderInput {
   orderNo: string;
   amountCny: string;
   credits: number;
+  expiresAt?: Date;
 }
 
 @Injectable()
@@ -41,6 +42,7 @@ export class WechatPayClient {
     const body = {
       appid: config.appId,
       mchid: config.merchantId,
+      ...(order.expiresAt ? { time_expire: order.expiresAt.toISOString().replace(/\.\d{3}Z$/, "+00:00") } : {}),
       description: `AI SaaS 点数充值 ${order.credits} 点`,
       out_trade_no: order.orderNo,
       notify_url: config.notifyUrl,
@@ -88,6 +90,7 @@ export class WechatPayClient {
     const body = {
       appid: config.appId,
       mchid: config.merchantId,
+      ...(order.expiresAt ? { time_expire: order.expiresAt.toISOString().replace(/\.\d{3}Z$/, "+00:00") } : {}),
       description: `AI SaaS 点数充值 ${order.credits} 点`,
       out_trade_no: order.orderNo,
       notify_url: config.notifyUrl,
@@ -141,6 +144,7 @@ export class WechatPayClient {
     const body = {
       appid: config.appId,
       mchid: config.merchantId,
+      ...(order.expiresAt ? { time_expire: order.expiresAt.toISOString().replace(/\.\d{3}Z$/, "+00:00") } : {}),
       description: `AI SaaS 点数充值 ${order.credits} 点`,
       out_trade_no: order.orderNo,
       notify_url: config.notifyUrl,
@@ -182,7 +186,7 @@ export class WechatPayClient {
       throw new AppException(50002, "微信支付配置缺失", HttpStatus.INTERNAL_SERVER_ERROR);
     }
 
-    this.verifyNotificationSignature(body, request, config);
+    this.verifySignature(request.rawBody?.toString("utf8") ?? JSON.stringify(body), name => header(request, name), config);
 
     const resource = objectValue(body.resource);
 
@@ -229,6 +233,9 @@ export class WechatPayClient {
 
     const path = `/v3/pay/transactions/out-trade-no/${encodeURIComponent(orderNo)}?mchid=${encodeURIComponent(config.merchantId)}`;
     const payload = await this.getJson<{
+      code?: string;
+      mchid?: string;
+      appid?: string;
       out_trade_no?: string;
       transaction_id?: string;
       trade_state?: string;
@@ -239,10 +246,17 @@ export class WechatPayClient {
       message?: string;
     }>(path, config, "微信支付订单查询失败");
 
+    if (payload.code === "ORDER_NOT_EXIST") {
+      return { orderNo, providerTradeNo: null, paid: false, closed: false, notFound: true,
+        amountCny: null, paidAt: null, raw: { code: payload.code } };
+    }
     const paid = payload.trade_state === "SUCCESS";
+    if (paid && (payload.mchid !== config.merchantId || payload.appid !== config.appId)) {
+      throw new AppException(40004, "微信付款主体与本单不匹配，请核对渠道流水", HttpStatus.CONFLICT);
+    }
 
     return {
-      orderNo: payload.out_trade_no ?? orderNo,
+      orderNo: payload.out_trade_no ?? "",
       providerTradeNo: payload.transaction_id ?? null,
       paid,
       closed: payload.trade_state === "CLOSED" || payload.trade_state === "REVOKED" || payload.trade_state === "PAYERROR",
@@ -252,26 +266,33 @@ export class WechatPayClient {
     };
   }
 
-  private verifyNotificationSignature(body: Record<string, unknown>, request: HeaderRequestLike, config: WechatRuntimeConfig) {
-    const timestamp = header(request, "wechatpay-timestamp");
-    const nonce = header(request, "wechatpay-nonce");
-    const signature = header(request, "wechatpay-signature");
-    const serial = header(request, "wechatpay-serial");
+  async closeUnpaidOrder(orderNo: string) {
+    const config = await this.paymentConfigService.getWechatRuntimeConfig();
+    if (!config) throw new AppException(50002, "微信支付配置缺失", HttpStatus.INTERNAL_SERVER_ERROR);
+    const path = `/v3/pay/transactions/out-trade-no/${encodeURIComponent(orderNo)}/close`;
+    await this.postJson(path, JSON.stringify({ mchid: config.merchantId }), config, "微信暂未确认关单");
+    return true;
+  }
+
+  private verifySignature(rawBody: string, read: (name: string) => string | null | undefined, config: WechatRuntimeConfig) {
+    const timestamp = read("wechatpay-timestamp");
+    const nonce = read("wechatpay-nonce");
+    const signature = read("wechatpay-signature");
+    const serial = read("wechatpay-serial");
     const expectedSerial = config.publicKeyId;
 
-    if (!timestamp || !nonce || !signature) {
-      throw new AppException(40001, "微信支付回调签名头不完整", HttpStatus.BAD_REQUEST);
+    if (!timestamp || !nonce || !signature || !serial) {
+      throw new AppException(40001, "微信支付签名信息不完整", HttpStatus.BAD_REQUEST);
     }
 
-    if (expectedSerial && serial && serial !== expectedSerial) {
+    if (expectedSerial && serial !== expectedSerial) {
       throw new AppException(40001, "微信支付平台证书序列号不匹配", HttpStatus.BAD_REQUEST);
     }
 
-    const rawBody = request.rawBody?.toString("utf8") ?? JSON.stringify(body);
     const message = `${timestamp}\n${nonce}\n${rawBody}\n`;
 
     if (!verifyRsaSha256(message, signature, config.publicKey)) {
-      throw new AppException(40001, "微信支付回调验签失败", HttpStatus.BAD_REQUEST);
+      throw new AppException(40001, "微信支付验签失败，请稍后核对", HttpStatus.BAD_REQUEST);
     }
   }
 
@@ -366,6 +387,7 @@ export class WechatPayClient {
         accept: "application/json",
         authorization: this.authorization(method, path, body, config)
       };
+      if (config.publicKeyId?.startsWith("PUB_KEY_ID_")) headers["Wechatpay-Serial"] = config.publicKeyId;
 
       if (body) {
         headers["content-type"] = "application/json";
@@ -373,6 +395,7 @@ export class WechatPayClient {
 
       response = await fetch(`${this.gatewayUrl()}${path}`, {
         method,
+        signal: AbortSignal.timeout(10_000),
         headers,
         ...(body ? { body } : {})
       });
@@ -391,10 +414,16 @@ export class WechatPayClient {
       }
     }
 
+    if (method === "GET" && response.status === 404 && payload.code === "ORDER_NOT_EXIST") return payload as T;
     if (!response.ok) {
       throw new AppException(40004, this.wechatGatewayMessage(payload, fallbackMessage), HttpStatus.BAD_REQUEST);
     }
 
+    const timestamp = Number(response.headers.get("wechatpay-timestamp"));
+    if (!Number.isFinite(timestamp) || Math.abs(Date.now() / 1000 - timestamp) > 300) {
+      throw new AppException(40004, "微信支付应答时间无效，请重新核对", HttpStatus.BAD_REQUEST);
+    }
+    this.verifySignature(text, name => response.headers.get(name), config);
     return payload as T;
   }
 

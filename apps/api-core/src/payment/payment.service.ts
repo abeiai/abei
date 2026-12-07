@@ -1,11 +1,13 @@
 import { MembershipService, type MembershipSnapshot } from "../membership/membership.service.js";
 import { membershipPeriodEnd } from "../membership/membership-rules.js";
 import { randomBytes } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { HttpStatus, Inject, Injectable } from "@nestjs/common";
 import { getPrismaClient, type Prisma } from "@xueleai/database";
 import { AppException } from "../common/app-exception.js";
 import { CreatePaymentOrderDto } from "./dto/create-payment-order.dto.js";
 import { UpsertBillingProductDto } from "./dto/billing-product.dto.js";
+import { checkoutDeadline, checkoutStatus, firstCheckDelayMs, nextUnpaidCheck, reserveCheckout } from "./payment-checkout.js";
 import { AlipayClient } from "./alipay.client.js";
 import { amountToCents, WechatPayClient } from "./wechat-pay.client.js";
 import { PaymentConfigService } from "./payment-config.service.js";
@@ -14,7 +16,6 @@ import { toInputJson } from "./payment-crypto.js";
 import { getClientIp, getHeaderValue, getUserAgent, type HeaderRequestLike } from "../security/request-types.js";
 import type {
   ChannelQueryResult,
-  PaymentChannelOrder,
   PaymentProduct,
   PaymentProvider,
   PaymentScene,
@@ -107,67 +108,131 @@ export class PaymentService {
     }
 
     const membershipSnapshot = dto.packageCode.startsWith("membership:") ? await this.membershipService.snapshot(dto.packageCode) : null;
-    const selectedPackage = membershipSnapshot ? {id: null, amountCny: membershipSnapshot.amountCny, credits: membershipSnapshot.credits} : await this.getPackage(dto.packageCode);
-    const order = await this.prisma.paymentOrder.create({
-      data: {
-        userId,
-        rechargeProductId: selectedPackage.id,
-        membershipSnapshot: membershipSnapshot ? JSON.parse(JSON.stringify(membershipSnapshot)) as Prisma.InputJsonValue : undefined,
-        provider: dto.provider,
-        scene,
-        product,
-        action: this.paymentAction(product),
-        orderNo: this.createOrderNo(),
-        amountCny: selectedPackage.amountCny.toString(),
-        credits: selectedPackage.credits,
-        clientIp,
-        userAgent,
-        status: "CREATED"
-      }
-    });
-    const channelOrder = productAvailable
-      ? await this.createChannelOrder(product, userId, {
-          orderNo: order.orderNo,
-          amountCny: order.amountCny.toString(),
-          credits: order.credits,
-          clientIp
-        })
-      : this.createUnconfiguredChannelOrder(product);
-    const updatedOrder = await this.prisma.paymentOrder.update({
-      where: {
-        id: order.id
-      },
-      data: {
-        status: channelOrder.paymentMode === "REAL" ? "PAYING" : "CREATED",
-        product: channelOrder.product,
-        action: channelOrder.action,
-        paymentUrl: channelOrder.paymentUrl,
-        qrCodeUrl: channelOrder.qrCodeUrl,
-        launchParams: channelOrder.launchParams ?? undefined,
-        providerPayload: channelOrder.providerPayload ?? undefined
-      }
-    });
+    const selectedPackage = membershipSnapshot
+      ? { id: null, amountCny: membershipSnapshot.amountCny, credits: membershipSnapshot.credits }
+      : await this.getPackage(dto.packageCode);
+    const terms = {
+      userId, provider: dto.provider, scene, product, clientIp, userAgent,
+      rechargeProductId: selectedPackage.id,
+      membershipSnapshot: membershipSnapshot ? { ...membershipSnapshot } : undefined,
+      amountCny: selectedPackage.amountCny.toString(),
+      credits: selectedPackage.credits,
+      action: this.paymentAction(product),
+      orderNo: this.createOrderNo()
+    };
+    if ((dto.expectedAmountCny !== undefined && amountToCents(dto.expectedAmountCny) !== amountToCents(terms.amountCny)) ||
+        (dto.expectedCredits !== undefined && dto.expectedCredits !== terms.credits)) {
+      throw new AppException(40004, "套餐价格或点数已更新，请核对后再次确认", HttpStatus.CONFLICT);
+    }
+    const matchesQuote = (record: Prisma.PaymentOrderGetPayload<object>) =>
+      amountToCents(terms.amountCny) === amountToCents(record.amountCny.toString()) && record.credits === terms.credits &&
+      isDeepStrictEqual(record.membershipSnapshot, terms.membershipSnapshot ?? null);
+    const offerOrder = (record: Prisma.PaymentOrderGetPayload<object>) => {
+      const result = this.toPaymentOrder(record);
+      return matchesQuote(record) || record.status === "PAID" ? result :
+        { ...result, needsQuoteReview: true, paymentUrl: null, qrCodeUrl: null, launchParams: null };
+    };
+    if (dto.previousOrderId) {
+      const previous = await this.prisma.paymentOrder.findFirst({
+        where: {
+          userId, id: dto.previousOrderId, rechargeProductId: selectedPackage.id,
+          ...(membershipSnapshot ? {
+            AND: [
+              { membershipSnapshot: { path: ["planId"], equals: membershipSnapshot.planId } },
+              { membershipSnapshot: { path: ["period"], equals: membershipSnapshot.period } }
+            ]
+          } : {})
+        }
+      });
+      if (!previous) throw new AppException(40401, "支付订单不存在", HttpStatus.NOT_FOUND);
+      if (previous.status === "PAID") return this.toPaymentOrder(previous);
+      if (previous.replacementOrderId) return offerOrder(await this.findUserCheckout(userId, previous.replacementOrderId));
+      const replacing = !matchesQuote(previous) || previous.product !== product || previous.scene !== scene ||
+        (product === "WECHAT_H5" && previous.clientIp !== clientIp);
+      const resume = await this.checkBeforeReplacement(previous, replacing);
+      if (resume) return resume;
+    }
+    const { order, prepare } = await reserveCheckout(this.prisma, terms, dto.previousOrderId, !productAvailable);
+    if (!matchesQuote(order) && (order.status === "CREATED" || order.status === "PAYING")) {
+      if (prepare) await this.prisma.paymentOrder.updateMany({ where: { id: order.id, status: "CREATED", nextChannelActionAt: order.nextChannelActionAt },
+        data: { nextChannelActionAt: null } });
+      return offerOrder(order);
+    }
+    if (!prepare) return this.toPaymentOrder(order);
+    const claim = { id: order.id, status: "CREATED" as const, nextChannelActionAt: order.nextChannelActionAt };
 
-    return this.toPaymentOrder(updatedOrder);
+    try {
+      const channel = await this.createChannelOrder(product, userId, {
+        orderNo: order.orderNo, amountCny: order.amountCny.toString(), credits: order.credits,
+        clientIp, expiresAt: checkoutDeadline(order)
+      });
+      if (channel.paymentMode !== "REAL") {
+        throw new AppException(40004, "支付渠道暂不可用，请稍后重试", HttpStatus.BAD_REQUEST);
+      }
+      await this.prisma.paymentOrder.updateMany({
+        where: claim,
+        data: {
+          status: "PAYING", action: channel.action, paymentUrl: channel.paymentUrl, qrCodeUrl: channel.qrCodeUrl,
+          launchParams: channel.launchParams ?? undefined, providerPayload: channel.providerPayload ?? undefined,
+          nextChannelActionAt: new Date(Date.now() + firstCheckDelayMs)
+        }
+      });
+    } catch (error) {
+      // A lost gateway response may already have created the remote order. Retry its merchant order number.
+      await this.prisma.paymentOrder.updateMany({ where: claim, data: { nextChannelActionAt: null } });
+      throw error;
+    }
+    return this.toPaymentOrder(await this.prisma.paymentOrder.findUniqueOrThrow({ where: { id: order.id } }));
+  }
+
+  private async checkBeforeReplacement(previous: Prisma.PaymentOrderGetPayload<object>, replacing: boolean) {
+    const { checkoutExpired: expired, paymentMode } = checkoutStatus(previous);
+    if (paymentMode === "UNCONFIGURED") return null;
+    if (previous.status === "CREATED" && replacing && !expired) {
+      throw new AppException(40004, "原付款入口正在准备，请稍后再更换", HttpStatus.CONFLICT);
+    }
+    if (previous.status !== "PAYING" && !(previous.status === "CREATED" && previous.checkoutExpiresAt && expired)) return null;
+
+    const checked = await this.syncStoredOrder(previous);
+    if (checked.order.status === "PAID") return checked.order;
+    if (checked.order.status === "PAYING" && !replacing && !checked.order.checkoutExpired) return checked.order;
+    if (checked.channelStatus !== "UNPAID") return null;
+    if (checked.notFound) {
+      if (expired) return null;
+      throw new AppException(40004, "原付款入口仍有效，请查询付款结果或在到期后更换", HttpStatus.CONFLICT);
+    }
+    const client = previous.provider === "ALIPAY" ? this.alipayClient : this.wechatPayClient;
+    const closed = await client.closeUnpaidOrder(previous.orderNo).catch(() => false);
+    if (closed) {
+      await this.prisma.paymentOrder.updateMany({ where: { id: previous.id, status: { in: ["CREATED", "PAYING"] } },
+        data: { status: "CLOSED", nextChannelActionAt: null } });
+      return null;
+    }
+    // A payment can win the race with a request to close its order.
+    const latest = await this.syncOrder(previous.id);
+    if (latest.order.status === "PAID") return latest.order;
+    if (latest.order.status === "CLOSED") return null;
+    throw new AppException(40004, "渠道正在核对原订单，请稍后查询付款结果", HttpStatus.CONFLICT);
   }
 
   async getOrder(userId: string, id: string) {
-    const order = await this.prisma.paymentOrder.findFirst({
-      where: {
-        id,
-        userId
-      }
-    });
+    return this.toPaymentOrder(await this.findUserCheckout(userId, id));
+  }
 
-    if (!order) {
-      throw new AppException(40401, "支付订单不存在", HttpStatus.NOT_FOUND);
+  private async findUserCheckout(userId: string, id: string) {
+    const visited = new Set<string>();
+    while (!visited.has(id)) {
+      visited.add(id);
+      const order = await this.prisma.paymentOrder.findFirst({ where: { id, userId } });
+      if (!order) throw new AppException(40401, "支付订单不存在", HttpStatus.NOT_FOUND);
+      if (order.status === "PAID" || !order.replacementOrderId) return order;
+      id = order.replacementOrderId;
     }
-
-    return this.toPaymentOrder(order);
+    throw new AppException(50002, "订单关联异常，请联系管理员核对", HttpStatus.CONFLICT);
   }
 
   async syncUserOrder(userId: string, id: string) {
-    return this.syncOrderById(id, userId);
+    return this.syncStoredOrder(await this.findUserCheckout(userId, id));
   }
 
   async listAdminOrders() {
@@ -288,8 +353,8 @@ export class PaymentService {
       throw new AppException(40001, "支付渠道不支持", HttpStatus.BAD_REQUEST);
     }
 
-    if (process.env.ENABLE_MOCK_PAYMENT_NOTIFY !== "1" && process.env.NODE_ENV === "production") {
-      throw new AppException(40301, "生产环境不允许模拟支付回调", HttpStatus.FORBIDDEN);
+    if (!this.isMockPaymentAllowed()) {
+      throw new AppException(40301, "当前环境未启用模拟支付", HttpStatus.FORBIDDEN);
     }
 
     const orderNo = this.extractString(body.orderNo ?? body.out_trade_no);
@@ -312,10 +377,11 @@ export class PaymentService {
       throw new AppException(40401, "支付订单不存在", HttpStatus.NOT_FOUND);
     }
 
+    if (checkoutStatus(order).paymentMode !== "UNCONFIGURED") {
+      throw new AppException(40301, "仅支持本地模拟订单", HttpStatus.FORBIDDEN);
+    }
     return this.handleVerifiedNotify({
-      provider,
-      body,
-      headers: {},
+      provider, body, headers: {},
       verified: {
         orderNo,
         providerTradeNo: providerTradeNo || `MOCK${Date.now()}`,
@@ -327,78 +393,50 @@ export class PaymentService {
   }
 
   async syncOrder(id: string) {
-    return this.syncOrderById(id);
-  }
-
-  private async syncOrderById(id: string, userId?: string) {
-    const order = await this.prisma.paymentOrder.findFirst({
-      where: {
-        id,
-        ...(userId ? { userId } : {})
-      }
-    });
-
+    const order = await this.prisma.paymentOrder.findFirst({ where: { id } });
     if (!order) {
       throw new AppException(40401, "支付订单不存在", HttpStatus.NOT_FOUND);
     }
+    return this.syncStoredOrder(order);
+  }
 
+  private async syncStoredOrder(order: Prisma.PaymentOrderGetPayload<object>) {
+    if (order.status === "PAID" || order.status === "CLOSED" || order.status === "FAILED") {
+      return { synced: false, credited: false, order: this.toPaymentOrder(order), wallet: null,
+        channelStatus: order.status === "PAID" ? "PAID" : "CLOSED" };
+    }
+    if (checkoutStatus(order).paymentMode === "UNCONFIGURED") {
+      return { synced: false, credited: false, order: this.toPaymentOrder(order), wallet: null, channelStatus: "UNPAID" };
+    }
     const queryResult = await this.queryChannelOrder(order.provider, order.orderNo);
     this.assertOrderMatches(order, queryResult);
 
     if (queryResult.paid) {
+      if (!queryResult.providerTradeNo || !queryResult.amountCny) {
+        throw new AppException(40004, "渠道未返回完整的付款金额和流水号，请稍后核对", HttpStatus.BAD_REQUEST);
+      }
       const settled = await this.settlePaidOrder(order.provider, {
         orderNo: order.orderNo,
-        providerTradeNo: queryResult.providerTradeNo ?? "",
-        amountCny: queryResult.amountCny ?? order.amountCny.toString(),
+        providerTradeNo: queryResult.providerTradeNo,
+        amountCny: queryResult.amountCny,
         paidAt: queryResult.paidAt ?? new Date(),
         raw: queryResult.raw
       });
-
-      return {
-        synced: true,
-        credited: settled.credited,
-        order: settled.order,
-        wallet: settled.wallet,
-        channelStatus: "PAID"
-      };
+      return { synced: true, credited: settled.credited, order: settled.order, wallet: settled.wallet, channelStatus: "PAID" };
     }
 
-    if (queryResult.closed && order.status !== "PAID") {
-      const updatedOrder = await this.prisma.paymentOrder.update({
-        where: {
-          id: order.id
-        },
-        data: {
-          status: "CLOSED",
-          providerPayload: queryResult.raw
-        }
-      });
-
-      return {
-        synced: true,
-        credited: false,
-        order: this.toPaymentOrder(updatedOrder),
-        wallet: null,
-        channelStatus: "CLOSED"
-      };
-    }
-
-    const refreshedOrder = await this.prisma.paymentOrder.update({
-      where: {
-        id: order.id
-      },
+    // A callback can settle between the network request and this write.
+    await this.prisma.paymentOrder.updateMany({
+      where: { id: order.id, status: queryResult.closed ? { in: ["CREATED", "PAYING"] } : "PAYING" },
       data: {
-        providerPayload: queryResult.raw
+        ...(queryResult.closed ? { status: "CLOSED" as const } : {}),
+        providerPayload: queryResult.raw,
+        nextChannelActionAt: queryResult.closed ? null : nextUnpaidCheck(order.createdAt, Boolean(queryResult.notFound))
       }
     });
-
-    return {
-      synced: true,
-      credited: false,
-      order: this.toPaymentOrder(refreshedOrder),
-      wallet: null,
-      channelStatus: "UNPAID"
-    };
+    const current = await this.prisma.paymentOrder.findUniqueOrThrow({ where: { id: order.id } });
+    const channelStatus = current.status === "PAID" ? "PAID" : current.status === "CLOSED" ? "CLOSED" : "UNPAID";
+    return { synced: true, credited: false, order: this.toPaymentOrder(current), wallet: null, channelStatus, notFound: Boolean(queryResult.notFound) };
   }
 
   async supplementOrder(id: string) {
@@ -523,6 +561,7 @@ export class PaymentService {
         },
         data: {
           status: "PAID",
+          nextChannelActionAt: null,
           providerTradeNo: verified.providerTradeNo || undefined,
           notifyRaw: verified.raw,
           paidAt: verified.paidAt
@@ -535,6 +574,9 @@ export class PaymentService {
             id: order.id
           }
         });
+        if (currentOrder.status !== "PAID") {
+          throw new AppException(40004, "渠道已收款，订单状态冲突，请核对渠道流水", HttpStatus.CONFLICT);
+        }
         const wallet = await this.ensureWallet(transaction, order.userId);
 
         return {
@@ -616,6 +658,7 @@ export class PaymentService {
       amountCny: string;
       credits: number;
       clientIp: string | null;
+      expiresAt: Date;
     }
   ) {
     if (product === "ALIPAY_PRECREATE") {
@@ -662,18 +705,6 @@ export class PaymentService {
       ...order,
       openId: user.wechatOpenId
     });
-  }
-
-  private createUnconfiguredChannelOrder(product: PaymentProduct): PaymentChannelOrder {
-    return {
-      product,
-      action: this.paymentAction(product),
-      paymentUrl: null,
-      qrCodeUrl: null,
-      launchParams: null,
-      providerPayload: null,
-      paymentMode: "UNCONFIGURED"
-    };
   }
 
   private async queryChannelOrder(provider: PaymentProvider, orderNo: string) {
@@ -999,7 +1030,10 @@ export class PaymentService {
     providerPayload?: Prisma.JsonValue | null;
     notifyRaw?: Prisma.JsonValue | null;
     membershipSnapshot?: Prisma.JsonValue | null;
+    rechargeProductId?: string | null;
     paidAt: Date | null;
+    checkoutExpiresAt?: Date | null;
+    nextChannelActionAt?: Date | null;
     createdAt: Date;
     updatedAt: Date;
     user?: {
@@ -1008,7 +1042,7 @@ export class PaymentService {
       nickname: string;
     };
   }) {
-    const realPayment = Boolean(order.paymentUrl || order.qrCodeUrl);
+    const checkout = checkoutStatus(order);
 
     return {
       id: order.id,
@@ -1023,8 +1057,9 @@ export class PaymentService {
       amountCny: order.amountCny.toString(),
       credits: order.credits,
       membershipSnapshot: order.membershipSnapshot ?? null,
+      rechargeProductId: order.rechargeProductId ?? null,
       status: order.status,
-      statusName: this.statusName(order.status),
+      ...checkout,
       providerTradeNo: order.providerTradeNo,
       paymentUrl: order.paymentUrl ?? null,
       qrCodeUrl: order.qrCodeUrl ?? null,
@@ -1034,7 +1069,7 @@ export class PaymentService {
       paidAt: order.paidAt,
       createdAt: order.createdAt,
       updatedAt: order.updatedAt,
-      paymentMode: realPayment ? "REAL" : "UNCONFIGURED",
+      mockPaymentAllowed: checkout.paymentMode === "UNCONFIGURED" && this.isMockPaymentAllowed(),
       mockPaymentUrl: `https://mock-pay.local/${order.provider.toLowerCase()}/${order.orderNo}`,
       mockQrCodeUrl: `mock://payment/${order.provider.toLowerCase()}/${order.orderNo}`
     };
@@ -1042,18 +1077,6 @@ export class PaymentService {
 
   private providerName(provider: PaymentProvider) {
     return provider === "ALIPAY" ? "支付宝" : "微信支付";
-  }
-
-  private statusName(status: string) {
-    const names: Record<string, string> = {
-      CREATED: "已创建",
-      PAYING: "支付中",
-      PAID: "已支付",
-      CLOSED: "已关闭",
-      FAILED: "支付失败"
-    };
-
-    return names[status] ?? status;
   }
 
   async listAvailableProducts(userId: string) {

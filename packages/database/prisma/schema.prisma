@@ -1950,6 +1950,11 @@ model PaymentOrder {
   amountCny       Decimal            @db.Decimal(10, 2)
   credits         Int
   status          PaymentOrderStatus @default(CREATED)
+  checkoutExpiresAt DateTime?
+  nextChannelActionAt DateTime?
+  replacementOrderId String?
+  replacementOrder PaymentOrder? @relation("CheckoutReplacement", fields: [replacementOrderId], references: [id], onDelete: SetNull)
+  replacedOrders PaymentOrder[] @relation("CheckoutReplacement")
   providerTradeNo String?
   paymentUrl      String?
   qrCodeUrl       String?
@@ -1968,6 +1973,7 @@ model PaymentOrder {
   @@index([userId])
   @@index([rechargeProductId])
   @@index([status])
+  @@index([status, nextChannelActionAt])
   @@index([scene, product])
   @@index([provider, providerTradeNo])
   @@map("payment_orders")

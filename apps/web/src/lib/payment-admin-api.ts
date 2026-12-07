@@ -32,7 +32,7 @@ export interface PaymentSyncResult {
 }
 
 function getApiBaseUrl() {
-  return process.env.API_BASE_URL ?? "http://localhost:3322/api";
+  return process.env.API_BASE_URL ?? "http://localhost:3602/api";
 }
 
 async function getCookieHeader() {
@@ -83,14 +83,6 @@ export async function getAdminBillingProducts() {
 
 function text(formData: FormData, name: string) {
   return String(formData.get(name) ?? "").trim();
-}
-
-async function paymentMutation(path: string) {
-  await apiFetch<PaymentSyncResult>(path, {
-    method: "POST"
-  });
-  revalidatePath("/admin");
-  revalidatePath("/admin/payments");
 }
 
 function numberValue(formData: FormData, name: string, fallback = 0) {
@@ -149,10 +141,18 @@ export async function deleteBillingProductAction(formData: FormData) {
   revalidatePath("/pricing");
 }
 
-export async function syncPaymentOrderAction(formData: FormData) {
-  await paymentMutation(`/admin/payments/${text(formData, "id")}/sync`);
-}
-
-export async function supplementPaymentOrderAction(formData: FormData) {
-  await paymentMutation(`/admin/payments/${text(formData, "id")}/supplement`);
+export async function syncPaymentOrderAction(_previous: string, formData: FormData) {
+  const id = encodeURIComponent(text(formData, "id"));
+  try {
+    const result = await apiFetch<PaymentSyncResult>(`/admin/payments/${id}/sync`, { method: "POST" });
+    revalidatePath("/admin");
+    revalidatePath("/admin/payments");
+    revalidatePath(`/admin/payments/${id}`);
+    if (!result.synced) return `当前记录为${result.order.statusName}`;
+    if (result.order.status === "PAID") return "已核实付款，权益已到账";
+    if (result.channelStatus === "CLOSED") return "渠道已关闭订单";
+    return result.order.channelMessage || "渠道暂未确认收到付款";
+  } catch (error) {
+    return error instanceof Error ? error.message : "暂时无法核对，请稍后重试";
+  }
 }

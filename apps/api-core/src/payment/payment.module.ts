@@ -10,6 +10,7 @@ import { AlipayClient } from "./alipay.client.js";
 import { PaymentConfigService } from "./payment-config.service.js";
 import { PaymentController } from "./payment.controller.js";
 import { PaymentService } from "./payment.service.js";
+import { PaymentReconciliationService } from "./payment-reconciliation.service.js";
 import { WechatPayClient } from "./wechat-pay.client.js";
 import { WechatOAuthService } from "./wechat-oauth.service.js";
 
@@ -21,6 +22,6 @@ import { WechatOAuthService } from "./wechat-oauth.service.js";
     AdminPaymentConfigController,
     AdminBillingProductController
   ],
-  providers: [PaymentService, PaymentConfigService, AlipayClient, WechatPayClient, WechatOAuthService]
+  providers: [PaymentService, PaymentConfigService, AlipayClient, WechatPayClient, WechatOAuthService, PaymentReconciliationService]
 })
 export class PaymentModule {}

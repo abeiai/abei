@@ -37,6 +37,13 @@ export interface Wallet {
 }
 
 export interface PaymentOrder {
+  needsQuoteReview?: boolean;
+  rechargeProductId: string | null;
+  checkoutExpiresAt: string | null;
+  checkoutExpired: boolean;
+  canRetryPreparation: boolean;
+  channelMessage: string | null;
+  mockPaymentAllowed: boolean;
   membershipSnapshot?: { planId: string; name: string; rank: number; storageGb: number; learnerLimit: number; benefits: import("./membership").MembershipPlan["benefits"]; period: import("./membership").MembershipTerm; credits: number; amountCny: string } | null;
   id: string;
   userId: string;
@@ -128,7 +135,7 @@ export interface RechargeProduct {
 }
 
 function getApiBaseUrl() {
-  return process.env.API_BASE_URL ?? "http://localhost:3322/api";
+  return process.env.API_BASE_URL ?? "http://localhost:3602/api";
 }
 
 async function getCookieHeader() {
@@ -234,6 +241,7 @@ export async function createPaymentOrderAction(formData: FormData) {
   let target: string;
   const requestHeaders = await headers();
   const packageCode = text(formData, "packageCode");
+  const previousOrderId = text(formData, "previousOrderId");
   const returnPath = safeReturnPath(text(formData, "returnPath"));
 
   try {
@@ -246,12 +254,15 @@ export async function createPaymentOrderAction(formData: FormData) {
       body: JSON.stringify({
         provider: text(formData, "provider"),
         packageCode,
+        previousOrderId: previousOrderId || undefined,
+        expectedAmountCny: text(formData, "expectedAmountCny") || undefined,
+        expectedCredits: formData.has("expectedCredits") ? Number(text(formData, "expectedCredits")) : undefined,
         scene: text(formData, "scene")
       })
     });
-    target = paymentReturnTarget(returnPath, packageCode, { order: order.id });
+    target = paymentReturnTarget(returnPath, packageCode, { order: order.id, review: order.needsQuoteReview ? "1" : "" });
   } catch (error) {
-    target = paymentReturnTarget(returnPath, packageCode, { error: errorMessage(error) });
+    target = paymentReturnTarget(returnPath, packageCode, { order: previousOrderId, error: errorMessage(error) });
   }
 
   revalidatePath("/dashboard");

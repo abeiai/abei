@@ -1,6 +1,6 @@
 import { isMembershipExpiryEntry, isPointConsumeEntry, membershipExpiryDescription } from "@/lib/membership-ledger";
 import { getMyMembership } from "@/lib/membership-api";
-import { CheckCircle2, Coins, CreditCard, QrCode, WalletCards } from "lucide-react";
+import { Coins, CreditCard, QrCode, WalletCards } from "lucide-react";
 import Link from "next/link";
 
 import { DashboardShell } from "@/components/shell/dashboard-shell";
@@ -237,15 +237,6 @@ export default async function BillingPage({
           <Card>
             <CardContent className="pt-6 text-sm text-muted-foreground">
               操作失败：{params.error}
-            </CardContent>
-          </Card>
-        ) : null}
-
-        {params.paid ? (
-          <Card>
-            <CardContent className="flex items-center gap-3 pt-6 text-sm">
-              <CheckCircle2 data-icon="inline-start" />
-              支付成功回调已处理，钱包余额和流水已刷新。
             </CardContent>
           </Card>
         ) : null}

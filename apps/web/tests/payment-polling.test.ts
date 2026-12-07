@@ -3,7 +3,7 @@ import test from "node:test";
 
 import {
   isPendingPaymentStatus,
-  isPaidPaymentSyncPayload,
+  paymentPollNeedsRefresh,
   paymentSyncPath
 } from "../src/lib/payment-polling.js";
 
@@ -12,33 +12,14 @@ test("支付轮询使用用户订单同步接口", () => {
   assert.equal(paymentSyncPath("order/with/slash"), "/api/payment/orders/order%2Fwith%2Fslash/sync");
 });
 
-test("支付轮询只在同步结果确认已支付时跳转", () => {
-  assert.equal(
-    isPaidPaymentSyncPayload({
-      code: 0,
-      message: "成功",
-      data: {
-        channelStatus: "PAID",
-        order: {
-          status: "PAID"
-        }
-      }
-    }),
-    true
-  );
-  assert.equal(
-    isPaidPaymentSyncPayload({
-      code: 0,
-      message: "成功",
-      data: {
-        channelStatus: "UNPAID",
-        order: {
-          status: "PAYING"
-        }
-      }
-    }),
-    false
-  );
+test("渠道状态或下单准备状态变化时才刷新结算页", () => {
+  const pending = { id: "first", status: "PAYING" };
+  assert.equal(paymentPollNeedsRefresh(pending, pending), false);
+  assert.equal(paymentPollNeedsRefresh(pending, { ...pending, status: "PAID" }), true);
+  assert.equal(paymentPollNeedsRefresh(pending, { ...pending, status: "CLOSED" }), true);
+  assert.equal(paymentPollNeedsRefresh(pending, { ...pending, id: "replacement" }), true);
+  assert.equal(paymentPollNeedsRefresh(pending, { ...pending, checkoutExpired: true }), true);
+  assert.equal(paymentPollNeedsRefresh({ ...pending, status: "CREATED" }, { ...pending, status: "CREATED", canRetryPreparation: true }), true);
 });
 
 test("支付轮询只对待处理订单继续查单", () => {

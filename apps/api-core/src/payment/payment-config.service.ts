@@ -204,6 +204,7 @@ export class PaymentConfigService {
   private readonly prisma = getPrismaClient();
 
   async getAdminConfig() {
+    await this.ensureDefaults();
     const values = await this.getValues();
     const alipayReady = this.isAlipayReady(values);
     const wechatReady = this.isWechatReady(values);
@@ -243,6 +244,7 @@ export class PaymentConfigService {
   }
 
   async updateConfig(dto: UpdatePaymentConfigDto) {
+    await this.ensureDefaults();
     const current = await this.getValues();
     const next: ConfigValues = {
       paymentAlipayEnabled: String(dto.alipayEnabled),
@@ -463,7 +465,6 @@ export class PaymentConfigService {
   }
 
   private async getValues(): Promise<ConfigValues> {
-    await this.ensureDefaults();
     const configs = await this.prisma.systemConfig.findMany({
       where: {
         key: {

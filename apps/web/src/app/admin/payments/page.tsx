@@ -1,17 +1,14 @@
-import { RefreshCcw, ShieldCheck } from "lucide-react";
+import { PaymentOrderCheck } from "@/components/admin/payment-order-check";
 import Link from "next/link";
 
 import { PaymentProviderLabel } from "@/components/billing/payment-provider-label";
 import { AdminShell } from "@/components/shell/admin-shell";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import {
   getAdminPaymentOrders,
   getPaymentNotifyLogs,
-  supplementPaymentOrderAction,
-  syncPaymentOrderAction,
   type PaymentNotifyLog
 } from "@/lib/payment-admin-api";
 import type { PaymentOrder } from "@/lib/billing-api";
@@ -20,11 +17,11 @@ export const dynamic = "force-dynamic";
 
 function formatDate(value: string | null) {
   if (!value) {
-    return "未完成";
+    return "—";
   }
 
   return new Date(value).toLocaleString("zh-CN", {
-    hour12: false
+    timeZone: "Asia/Shanghai", hour12: false
   });
 }
 
@@ -54,14 +51,14 @@ export default async function AdminPaymentsPage() {
     <AdminShell
       active="/admin/payments"
       title="支付订单"
-      description="查看充值订单、渠道回调日志，并按真实渠道状态执行同步和补单。"
+      description="查看支付订单和渠道回调记录。"
     >
       <div className="flex flex-col gap-6">
         <Card>
           <CardHeader className="gap-4 md:flex-row md:items-center md:justify-between">
             <div className="flex flex-col gap-2">
               <CardTitle>订单列表</CardTitle>
-              <CardDescription>金额和点数以后端订单为准，补单必须先查询支付渠道。</CardDescription>
+              <CardDescription>核对时，渠道已确认的付款会自动入账。</CardDescription>
             </div>
           </CardHeader>
           <CardContent>
@@ -101,27 +98,13 @@ export default async function AdminPaymentsPage() {
                         <TableCell>¥{order.amountCny}</TableCell>
                         <TableCell>{order.credits.toLocaleString("zh-CN")} 点</TableCell>
                         <TableCell>
-                          <Badge variant={statusVariant(order.status)}>{order.statusName}</Badge>
+                          <Badge className="whitespace-nowrap" variant={order.checkoutExpired ? "muted" : statusVariant(order.status)}>{order.statusName}</Badge>
                         </TableCell>
                         <TableCell>{formatDate(order.paidAt)}</TableCell>
                         <TableCell>{formatDate(order.createdAt)}</TableCell>
                         <TableCell>
-                          <div className="flex flex-wrap gap-2">
-                            <form action={syncPaymentOrderAction}>
-                              <input name="id" type="hidden" value={order.id} />
-                              <Button size="sm" variant="outline" type="submit">
-                                <RefreshCcw data-icon="inline-start" />
-                                同步
-                              </Button>
-                            </form>
-                            <form action={supplementPaymentOrderAction}>
-                              <input name="id" type="hidden" value={order.id} />
-                              <Button size="sm" variant="outline" type="submit">
-                                <ShieldCheck data-icon="inline-start" />
-                                补单
-                              </Button>
-                            </form>
-                          </div>
+                          {order.status === "PAYING" || order.status === "CREATED"
+                            ? <PaymentOrderCheck id={order.id} /> : "—"}
                         </TableCell>
                       </TableRow>
                     ))

@@ -12,6 +12,7 @@ interface AlipayOrderInput {
   orderNo: string;
   amountCny: string;
   credits: number;
+  expiresAt?: Date;
 }
 
 @Injectable()
@@ -39,6 +40,8 @@ export class AlipayClient {
     const bizContent = {
       out_trade_no: order.orderNo,
       total_amount: order.amountCny,
+      ...(order.expiresAt ? { time_expire: formatAlipayTimestamp(order.expiresAt) } : {}),
+      ...(order.expiresAt ? { qr_code_timeout_express: `${Math.max(1, Math.ceil((order.expiresAt.getTime() - Date.now()) / 60_000))}m` } : {}),
       subject: `AI SaaS 点数充值 ${order.credits} 点`
     };
     const params = this.buildSignedParams("alipay.trade.precreate", bizContent, {
@@ -53,10 +56,10 @@ export class AlipayClient {
         out_trade_no?: string;
         qr_code?: string;
       };
-    }>(config.gatewayUrl, params);
+    }>(config.gatewayUrl, params, config.publicKey);
     const result = payload.alipay_trade_precreate_response;
 
-    if (!result || result.code !== "10000" || !result.qr_code) {
+    if (!result || result.code !== "10000" || !result.qr_code || result.out_trade_no !== order.orderNo) {
       throw new AppException(
         40004,
         `支付宝扫码支付下单失败：${result?.sub_msg || result?.msg || "支付宝接口异常"}`,
@@ -98,7 +101,8 @@ export class AlipayClient {
       out_trade_no: order.orderNo,
       total_amount: order.amountCny,
       subject: `AI SaaS 点数充值 ${order.credits} 点`,
-      product_code: "FAST_INSTANT_TRADE_PAY"
+      product_code: "FAST_INSTANT_TRADE_PAY",
+      ...(order.expiresAt ? { time_expire: formatAlipayTimestamp(order.expiresAt) } : {})
     };
     const params = this.buildSignedParams("alipay.trade.page.pay", bizContent, {
       notify_url: config.notifyUrl,
@@ -138,7 +142,8 @@ export class AlipayClient {
       out_trade_no: order.orderNo,
       total_amount: order.amountCny,
       subject: `AI SaaS 点数充值 ${order.credits} 点`,
-      product_code: "QUICK_WAP_WAY"
+      product_code: "QUICK_WAP_WAY",
+      ...(order.expiresAt ? { time_expire: formatAlipayTimestamp(order.expiresAt) } : {})
     };
     const params = this.buildSignedParams("alipay.trade.wap.pay", bizContent, {
       notify_url: config.notifyUrl,
@@ -172,9 +177,9 @@ export class AlipayClient {
       throw new AppException(40001, "支付宝回调缺少签名", HttpStatus.BAD_REQUEST);
     }
 
-    const content = buildAlipaySignContent(body);
-
-    if (!verifyRsaSha256(content, sign, config.publicKey)) {
+    const standard = buildAlipaySignContent({ ...body, sign_type: undefined });
+    if (!verifyRsaSha256(standard, sign, config.publicKey) &&
+        !(body.sign_type && verifyRsaSha256(buildAlipaySignContent(body), sign, config.publicKey))) {
       throw new AppException(40001, "支付宝回调验签失败", HttpStatus.BAD_REQUEST);
     }
 
@@ -203,7 +208,7 @@ export class AlipayClient {
       orderNo,
       providerTradeNo,
       amountCny,
-      paidAt: new Date(),
+      paidAt: alipayPaidAt(body.gmt_payment),
       raw: toInputJson(body)
     };
   }
@@ -218,35 +223,51 @@ export class AlipayClient {
     const params = this.buildSignedParams("alipay.trade.query", {
       out_trade_no: orderNo
     }, {}, config);
-    const response = await fetch(`${config.gatewayUrl}?${new URLSearchParams(params).toString()}`);
-    const payload = await response.json() as {
+    const payload = await this.postGateway<{
       alipay_trade_query_response?: {
         code?: string;
+        sub_code?: string;
         msg?: string;
         out_trade_no?: string;
         trade_no?: string;
         trade_status?: string;
         total_amount?: string;
+        send_pay_date?: string;
       };
-    };
+    }>(config.gatewayUrl, params, config.publicKey);
     const result = payload.alipay_trade_query_response;
 
-    if (!response.ok || !result || result.code !== "10000") {
-      throw new AppException(40004, "支付宝订单查询失败", HttpStatus.BAD_REQUEST);
+    if (result?.code === "40004" && result.sub_code === "ACQ.TRADE_NOT_EXIST") {
+      return { orderNo, providerTradeNo: null, paidAt: null, paid: false, closed: false, notFound: true,
+        amountCny: null, raw: { alipay_trade_query_response: { code: result.code, sub_code: result.sub_code } } };
+    }
+    if (!result || result.code !== "10000") {
+      const code = result?.sub_code || result?.code;
+      const suffix = code && /^[A-Za-z0-9._-]{1,64}$/.test(code) ? `（${code}）` : "";
+      throw new AppException(40004, `支付宝订单查询失败${suffix}`, HttpStatus.BAD_REQUEST);
     }
 
     const paid = result.trade_status === "TRADE_SUCCESS" || result.trade_status === "TRADE_FINISHED";
     const closed = result.trade_status === "TRADE_CLOSED";
 
     return {
-      orderNo: result.out_trade_no ?? orderNo,
+      orderNo: result.out_trade_no ?? "",
       providerTradeNo: result.trade_no ?? null,
       paid,
       closed,
       amountCny: result.total_amount ?? null,
-      paidAt: paid ? new Date() : null,
+      paidAt: paid ? alipayPaidAt(result.send_pay_date) : null,
       raw: toInputJson(payload)
     };
+  }
+
+  async closeUnpaidOrder(orderNo: string) {
+    const config = await this.paymentConfigService.getAlipayRuntimeConfig();
+    if (!config) throw new AppException(50002, "支付宝支付配置缺失", HttpStatus.INTERNAL_SERVER_ERROR);
+    const params = this.buildSignedParams("alipay.trade.close", { out_trade_no: orderNo }, {}, config);
+    const payload = await this.postGateway<{ alipay_trade_close_response?: { code?: string; out_trade_no?: string } }>(config.gatewayUrl, params, config.publicKey);
+    const result = payload.alipay_trade_close_response;
+    return result?.code === "10000" && result.out_trade_no === orderNo;
   }
 
   private buildSignedParams(
@@ -276,23 +297,45 @@ export class AlipayClient {
     return params;
   }
 
-  private async postGateway<TPayload>(gatewayUrl: string, params: Record<string, string>) {
+  private async postGateway<TPayload>(gatewayUrl: string, params: Record<string, string>, publicKey: string) {
     const response = await fetch(gatewayUrl, {
       method: "POST",
+      signal: AbortSignal.timeout(10_000),
       headers: {
         "Content-Type": "application/x-www-form-urlencoded;charset=utf-8"
       },
       body: new URLSearchParams(params)
     });
-    const payload = await response.json() as TPayload;
-
     if (!response.ok) {
       throw new AppException(40004, "支付宝接口请求失败", HttpStatus.BAD_REQUEST);
     }
 
-    return payload;
+    const raw = await response.text();
+    const key = params.method.replaceAll(".", "_") + "_response";
+    const envelope = JSON.parse(raw);
+    if (envelope[key]?.code === "10000") {
+      const content = alipaySignedObject(raw, key);
+      if (!content || typeof envelope.sign !== "string" || !verifyRsaSha256(content, envelope.sign, publicKey)) {
+        throw new AppException(40004, "支付宝应答验签失败，请稍后核对", HttpStatus.BAD_REQUEST);
+      }
+      envelope[key] = JSON.parse(content);
+    }
+    return envelope as TPayload;
   }
 
+}
+
+// Signatures cover the original JSON bytes, including whitespace and escape sequences.
+function alipaySignedObject(raw: string, key: string) {
+  const match = new RegExp(`"${key}"\\s*:\\s*(?=\\{)`).exec(raw);
+  if (!match) return null;
+  const value = raw.slice(match.index + match[0].length);
+  let depth = 0;
+  for (const token of value.matchAll(/"(?:\\.|[^"\\])*"|[{}]/g)) {
+    if (token[0] === "{") depth++;
+    if (token[0] === "}" && --depth === 0) return value.slice(0, token.index + 1);
+  }
+  return null;
 }
 
 export function buildAlipaySignContent(params: Record<string, unknown>) {
@@ -312,23 +355,16 @@ export function buildAlipaySignContent(params: Record<string, unknown>) {
 }
 
 function formatAlipayTimestamp(value: Date) {
-  const pad = (input: number) => String(input).padStart(2, "0");
-
-  return [
-    value.getFullYear(),
-    "-",
-    pad(value.getMonth() + 1),
-    "-",
-    pad(value.getDate()),
-    " ",
-    pad(value.getHours()),
-    ":",
-    pad(value.getMinutes()),
-    ":",
-    pad(value.getSeconds())
-  ].join("");
+  // Alipay expects a Beijing wall-clock timestamp, including when the server runs in UTC.
+  return new Date(value.getTime() + 8 * 60 * 60_000).toISOString().slice(0, 19).replace("T", " ");
 }
 
 function stringValue(value: unknown) {
   return typeof value === "string" || typeof value === "number" ? String(value).trim() : "";
+}
+
+function alipayPaidAt(value: unknown) {
+  const timestamp = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(String(value))
+    ? Date.parse(String(value).replace(" ", "T") + "+08:00") : NaN;
+  return Number.isFinite(timestamp) ? new Date(timestamp) : new Date();
 }
