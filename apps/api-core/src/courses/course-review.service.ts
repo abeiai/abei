@@ -1,3 +1,4 @@
+import { queuePictureBookExports } from "../picture-books/picture-book-export.js";
 import { withdrawStandaloneBookShares } from "./album-sharing.js";
 import { creatorAssetId, readCreatorAssetReference } from "../creator/creator-assets.service.js";
 import { HttpStatus, Inject, Injectable, Logger, Optional } from "@nestjs/common";
@@ -918,10 +919,13 @@ export class CourseReviewService {
 
     for (const item of request.courseRevision.items) {
       const submitted = submittedMaterials.get(item.publicationId);
-      if (item.materialType === "PICTURE_BOOK" && !item.pinnedHash) {
-        const snapshot = submitted?.materialSnapshot ?? item.publication.approvedSnapshot;
-        const hash = submitted?.materialHash ?? item.publication.approvedHash;
-        if (snapshot && hash) await transaction.courseRevisionItem.update({ where: { id: item.id }, data: { pinnedSnapshot: snapshot as Prisma.InputJsonValue, pinnedHash: hash } });
+      if (item.materialType === "PICTURE_BOOK" && item.pictureBookId) {
+        const snapshot = item.pinnedSnapshot ?? submitted?.materialSnapshot ?? item.publication.approvedSnapshot;
+        const hash = item.pinnedHash ?? submitted?.materialHash ?? item.publication.approvedHash;
+        if (snapshot && hash) {
+          if (!item.pinnedHash) await transaction.courseRevisionItem.update({ where: { id: item.id }, data: { pinnedSnapshot: snapshot as Prisma.InputJsonValue, pinnedHash: hash } });
+          await queuePictureBookExports(transaction, item.pictureBookId, hash, snapshot);
+        }
       }
 
       if (submitted?.firstPublication && item.publication.approvedHash === null) {
@@ -954,16 +958,20 @@ export class CourseReviewService {
       throw new AppException(50001, "课件审核数据不完整", HttpStatus.INTERNAL_SERVER_ERROR);
     }
 
+    const approvedHash = hashCourseSnapshot(request.afterSnapshot);
     await transaction.courseMaterialPublication.update({
       where: { id: request.materialPublicationId },
       data: {
         status: "APPROVED",
-        approvedHash: hashCourseSnapshot(request.afterSnapshot),
+        approvedHash,
         approvedSnapshot: toJson(request.afterSnapshot),
-        currentHash: hashCourseSnapshot(request.afterSnapshot),
+        currentHash: approvedHash,
         currentSnapshot: toJson(request.afterSnapshot)
       }
     });
+    if (request.materialPublication.pictureBookId) {
+      await queuePictureBookExports(transaction, request.materialPublication.pictureBookId, approvedHash, request.afterSnapshot);
+    }
   }
 
   private async verifySubmittedCourseMaterials(

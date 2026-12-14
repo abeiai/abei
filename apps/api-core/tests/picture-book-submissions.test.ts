@@ -93,6 +93,7 @@ test("单本绘本公开分享要求本人账号和完成的图文，重复提�
     await prisma.pictureBook.update({where:{id:book.id},data:{title:"未审核的新标题",pages:[{position:0,caption:"私密新页",imageUrl:"https://r.abeiai.com/private-new.png"}]}});
     const approved=await adminPost("approve",{expectedUpdatedAt:ready.updatedAt}); assert.equal(approved.status,201);
     assert.equal((await approved.json()).data.status,"APPROVED");
+    assert.equal(await prisma.pictureBookExport.count({where:{pictureBookId:book.id,language:"original"}}),1);
     assert.equal((await adminPost("reject",{expectedUpdatedAt:ready.updatedAt,reason:"内容不符规范"})).status,409);
     const previousMediaBase=process.env.S3_PUBLIC_BASE_URL;
     process.env.S3_PUBLIC_BASE_URL="https://r.abeiai.com";
@@ -160,6 +161,7 @@ test("单本绘本公开分享要求本人账号和完成的图文，重复提�
     const rejected=(await (await submit(rejectBook.id)).json()).data;
     const reject=await fetch(`${base}/admin/picture-book-submissions/${rejected.id}/reject`,{method:"POST",headers:{Cookie:adminCookie,"Content-Type":"application/json"},body:JSON.stringify({expectedUpdatedAt:rejected.updatedAt,reason:"缺少完整故事"})}); assert.equal(reject.status,201);
     assert.equal((await fetch(`${base}/public/picture-books/${rejectBook.id}/play`)).status,404);
+    assert.equal(await prisma.pictureBookExport.count({where:{pictureBookId:rejectBook.id}}),0);
     const resubmit=(await (await submit(rejectBook.id)).json()).data; assert.equal(resubmit.id,rejected.id); assert.equal(resubmit.status,"PENDING"); assert.equal(resubmit.reviewNote,null);
   } finally {
     await app.close();

@@ -1,5 +1,5 @@
 import { layoutNarration } from "./picture-book-text-layout.js";
-import { stagePublishedTextLayout } from "./picture-book-layout-review.js";
+import { stagePublishedTextLayout, withoutAutomaticTextLayoutMarker } from "./picture-book-layout-review.js";
 import { pictureBookSharingState, publishedAlbumRevisionWhere } from "../courses/album-sharing.js";
 import { creatorAssetId, readCreatorAssetReference } from "../creator/creator-assets.service.js";
 import { HttpStatus, Inject, Injectable } from "@nestjs/common";
@@ -10,7 +10,8 @@ import { AudioService } from "../audio/audio.service.js";
 import { AppException } from "../common/app-exception.js";
 import { parseHistoryQuery, type HistoryQuery } from "../common/history-query.js";
 import { CourseReviewService } from "../courses/course-review.service.js";
-import { snapshotCourseMaterial } from "../courses/course-domain.js";
+import { libraryExportVersion, submissionSnapshot } from "./picture-book-export.js";
+import { hashCourseSnapshot, snapshotCourseMaterial } from "../courses/course-domain.js";
 import { displayImage } from "../media/image-variants.js";
 import { MediaService, type UploadedFileLike } from "../media/media.service.js";
 import type { ProfileSubject } from "../profiles/profile-context.types.js";
@@ -36,7 +37,13 @@ const presets = [
 export class PictureBookService {
   private readonly prisma: PrismaClient = getPrismaClient();
 
-  constructor(private readonly aiService: AiService, private readonly audioService: AudioService, private readonly mediaService: MediaService, @Inject(CourseReviewService) private readonly courseReviewService: CourseReviewService, @Inject(SystemConfigService) private readonly systemConfigService: SystemConfigService) {}
+  constructor(
+    @Inject(AiService) private readonly aiService: AiService,
+    @Inject(AudioService) private readonly audioService: AudioService,
+    @Inject(MediaService) private readonly mediaService: MediaService,
+    @Inject(CourseReviewService) private readonly courseReviewService: CourseReviewService,
+    @Inject(SystemConfigService) private readonly systemConfigService: SystemConfigService
+  ) {}
 
   async list(userId: string) {
     const rows = await this.prisma.pictureBook.findMany({ where: { userId }, orderBy: { updatedAt: "desc" }, take: 50, include: { submission: { select: { status: true, reviewNote: true, publishedAt: true } }, revisionItems: { where: { revision: publishedAlbumRevisionWhere }, select: { id: true }, take: 1 } } });
@@ -94,14 +101,41 @@ export class PictureBookService {
 
   async playback(subject: ProfileSubject, id: string) {
     const own = subject.mode === "ACCOUNT"
-      ? await this.prisma.pictureBook.findFirst({ where: { id, userId: subject.userId } })
+      ? await this.prisma.pictureBook.findFirst({ where: { id, userId: subject.userId }, include: {
+          submission: { select: { publishedAt: true, publishedCoverUrl: true, publishedHash: true, publishedVersion: true, publishedSnapshot: true } },
+          revisionItems: { where: { revision: publishedAlbumRevisionWhere }, select: { pinnedHash: true, publication: { select: { approvedHash: true } } } }
+        } })
       : null;
-    if (own) return playbackFromSnapshot(id, snapshotCourseMaterial("PICTURE_BOOK", own));
+    if (own) {
+      const snapshot = snapshotCourseMaterial("PICTURE_BOOK", own);
+      const book = playbackFromSnapshot(id, snapshot);
+      const published = own.submission;
+      if (published?.publishedAt && published.publishedCoverUrl && published.publishedHash) {
+        const content = withoutAutomaticTextLayoutMarker(published.publishedSnapshot);
+        delete content.libraryCoverUrl;
+        if (hashCourseSnapshot(content) === hashCourseSnapshot(submissionSnapshot(own).snapshot)) {
+          return { ...book, download: { source: "library", version: libraryExportVersion(published.publishedHash, published.publishedVersion) } };
+        }
+      }
+      const version = hashCourseSnapshot(snapshot);
+      if (own.revisionItems?.some(item => (item.pinnedHash ?? item.publication.approvedHash) === version)) {
+        return { ...book, download: { source: "course", version } };
+      }
+      return book;
+    }
+    return this.approvedCoursePlayback(subject, id);
+  }
 
+  async approvedCoursePlayback(subject: ProfileSubject, id: string, version?: string) {
     const item = await this.prisma.courseRevisionItem.findFirst({
       where: {
-        pictureBookId: id,
-        revision: { approvedFor: { is: {
+        pictureBookId: id, materialType: "PICTURE_BOOK",
+        publication: { pictureBookId: id, approvedHash: { not: null } },
+        OR: [
+          { pinnedHash: version ?? { not: null } },
+          { pinnedHash: null, publication: { approvedHash: version ?? { not: null }, status: "APPROVED" } }
+        ],
+        revision: { status: "APPROVED", approvedFor: { is: {
           publishedAt: { not: null },
           ...(subject.mode === "LEARNER" ? {
             learnerAuthorizations: { some: { learnerId: subject.learnerId } },
@@ -110,15 +144,16 @@ export class PictureBookService {
               { enrollments: { some: { userId: subject.userId } } }
             ]
           } : {})
-        } } },
-        publication: { approvedHash: { not: null }, status: "APPROVED" }
+        } } }
       },
       select: { pinnedSnapshot: true, pinnedHash: true, publication: { select: { approvedHash: true, approvedSnapshot: true } } }
     });
-    if (!item?.publication.approvedHash || !item.publication.approvedSnapshot) {
+    const hash = item?.pinnedHash ?? item?.publication.approvedHash;
+    const snapshot = item?.pinnedHash ? item.pinnedSnapshot : item?.publication.approvedSnapshot;
+    if (!hash || !snapshot) {
       throw new AppException(40401, "绘本作品不存在或尚未发布", HttpStatus.NOT_FOUND);
     }
-    return playbackFromSnapshot(id, item.pinnedSnapshot ?? item.publication.approvedSnapshot);
+    return { ...playbackFromSnapshot(id, snapshot), download: { source: "course", version: hash } };
   }
 
   async pageImage(subject: ProfileSubject, id: string, position: number, width?: number) {

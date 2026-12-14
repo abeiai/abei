@@ -13,7 +13,7 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends ffmpeg openssl \
   && rm -rf /var/lib/apt/lists/*
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends fonts-noto-cjk \
+  && apt-get install -y --no-install-recommends fonts-noto-cjk fonts-noto-core \
   && rm -rf /var/lib/apt/lists/*
 RUN npm config set registry https://registry.npmjs.org \
   && npm install -g pnpm@10.33.0 \

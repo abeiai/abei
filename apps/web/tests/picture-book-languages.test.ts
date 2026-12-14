@@ -45,3 +45,13 @@ test("标题随选择语言切换，缺少独立标题译文时读取与书名�
   assert.equal(pictureBookTitleForLanguage({ ...book, titleTranslations: [{ language: "en", title: "Creation" }] }, "en"), "Creation");
   assert.equal(pictureBookTitleForLanguage({ ...book, pages: [{ ...book.pages[0]!, caption: "封面标语" }] }, "en"), "创造");
 });
+
+test("绘本下载按整本所选语种显示视频按钮，缺译页不会借用原文语音", async () => {
+  const { pictureBookDownloadOptions } = await import("../src/lib/picture-book-languages.js");
+  const sample = [...pages, { caption: "你好", audioUrl: null, translations: [{ language: "fr", caption: "Bonjour", audioUrl: null }] }];
+  assert.deepEqual(pictureBookDownloadOptions(sample, "fr"), { languages: ["en", "fr"], hasAudio: false });
+  assert.equal(pictureBookDownloadOptions(sample, "en").hasAudio, true);
+  const layout = [{ caption: "", audioUrl: "old.mp3", textLayout: { enabled: true, versions: [{ language: "fr", boxes: [], audioUrl: "fr.mp3" }] } }];
+  assert.equal(pictureBookDownloadOptions(layout, "original").hasAudio, false);
+  assert.equal(pictureBookDownloadOptions(layout, "fr").hasAudio, true);
+});

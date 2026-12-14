@@ -20,6 +20,9 @@ function publicR2MediaUrl(source: string | null, kind: 'image' | 'audio') {
         return source;
     } catch { return undefined; }
 }
+export function pictureBookStorageSource(url: string, kind: 'image' | 'audio') {
+    return publicR2MediaUrl(url, kind) ? url.split(/[?#]/, 1)[0]! : url;
+}
 export type CreatorMediaViewer = {
     userId?: string;
     admin?: boolean;
@@ -60,12 +63,14 @@ export class CreatorMediaService {
         if (!snapshot)
             fail('绘本尚未发布', 404);
         const book = playbackFromSnapshot(row.pictureBookId!, snapshot);
-        const publicMedia = !v.learnerId && revision.status === 'APPROVED' && Boolean(revision.course.publishedAt) && revision.course.approvedRevisionId === revision.id;
-        return { book, publicMedia };
+        const published = revision.status === 'APPROVED' && Boolean(revision.course.publishedAt) && revision.course.approvedRevisionId === revision.id;
+        const version = row.pinnedHash ?? row.publication.approvedHash;
+        const download = published && version ? { source: 'course', version } : undefined;
+        return { book, publicMedia: !v.learnerId && published, download };
     }
     async play(id: string, v: CreatorMediaViewer) {
-        const { book, publicMedia } = await this.item(id, v);
-        return { ...book, pages: book.pages.map(page => {
+        const { book, publicMedia, download } = await this.item(id, v);
+        return { ...book, ...(download ? { download } : {}), pages: book.pages.map(page => {
             const publicImageUrl = publicMedia ? publicR2MediaUrl(page.imageUrl, 'image') : undefined;
             const publicAudioUrl = publicMedia ? publicR2MediaUrl(page.audioUrl, 'audio') : undefined;
             return { ...page,
@@ -88,7 +93,7 @@ export class CreatorMediaService {
             return readPictureBookDemoImage(url);
         // The signed S3 reader expects an object key without ordinary public URL parameters.
         // Never strip parameters from private or signed URLs.
-        const source = publicMedia && publicR2MediaUrl(url, kind) ? url.split(/[?#]/, 1)[0]! : url;
+        const source = publicMedia ? pictureBookStorageSource(url, kind) : url;
         const result = await (creatorAssetId(source) ? readCreatorAssetReference(source, false, kind === 'image' ? width : undefined) : kind === 'image' ? this.media.readPictureBookStoredImage(source, width, url) : this.media.readPictureBookStoredAudio(source));
         if (kind === 'image' && width && publicMedia && publicR2MediaUrl(url, 'image')) {
             try {

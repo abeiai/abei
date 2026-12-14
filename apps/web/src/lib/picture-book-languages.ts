@@ -26,6 +26,25 @@ export function pictureBookInitialLanguage(language: string | null, availableLan
   return language && availableLanguages.includes(language) ? language : "original";
 }
 
+type DownloadPage = PictureBookTranslatedPage & {
+  textLayout?: { enabled: boolean; versions: Array<{ language: string; audioUrl: string | null }> };
+};
+
+export function pictureBookDownloadOptions(pages: DownloadPage[], language: string) {
+  const languages = new Set<string>();
+  let hasAudio = false;
+  for (const page of pages) {
+    const layout = page.textLayout?.enabled;
+    const versions = layout ? page.textLayout!.versions : page.translations?.filter(item => item.caption.trim());
+    if (!layout && language === "original" && page.audioUrl) hasAudio = true;
+    for (const version of versions ?? []) {
+      if (version.language !== "original") languages.add(version.language);
+      if (version.language === language && version.audioUrl) hasAudio = true;
+    }
+  }
+  return { languages: [...languages], hasAudio };
+}
+
 export function pictureBookPageContent(page: PictureBookTranslatedPage, selectedLanguage: string) {
   const translation = page.translations?.find(item => item.language === selectedLanguage && item.caption.trim());
   const publicAudioUrl = translation ? translation.publicAudioUrl : page.publicAudioUrl;

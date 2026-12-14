@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { ArrowLeft, Captions, ChevronLeft, ChevronRight, EyeOff, Info, LayoutTemplate, LoaderCircle, Maximize, Minimize, PanelLeft, PanelsTopLeft, Pause, Play, SkipBack, SkipForward, SlidersHorizontal, Volume2, VolumeX, X } from "lucide-react";
+import { ArrowLeft, Captions, ChevronLeft, ChevronRight, Download, EyeOff, Info, LayoutTemplate, LoaderCircle, Maximize, Minimize, PanelLeft, PanelsTopLeft, Pause, Play, SkipBack, SkipForward, SlidersHorizontal, Volume2, VolumeX, X } from "lucide-react";
 import { type CSSProperties, useCallback, useEffect, useId, useRef, useState } from "react";
 import { publishLearningContext, publishLearningEvent } from "@/components/learning/learner-learning-provider";
 import { pictureBookPageImageSource } from "@/lib/picture-book-images";
@@ -13,7 +13,7 @@ import { PictureBookTextOverlay } from "./picture-book-text-overlay";
 import { readerPageContent, type PictureBookTextLayout } from "@/lib/picture-book-text-layout";
 import { addPictureBookAudioFallback, pictureBookPageAudioSource } from "@/lib/picture-book-audio";
 import { creatorPictureBookImageSources, creatorPictureBookMediaSources } from "@/lib/picture-book-public-media";
-import { pictureBookAvailableLanguages, pictureBookInitialLanguage, pictureBookLanguageName, pictureBookOriginalLabel, pictureBookTitleForLanguage, type PictureBookTranslation } from "@/lib/picture-book-languages";
+import { pictureBookDownloadOptions, pictureBookInitialLanguage, pictureBookLanguageName, pictureBookOriginalLabel, pictureBookTitleForLanguage, type PictureBookTranslation } from "@/lib/picture-book-languages";
 import { pictureBookEnglishLevelLabel } from "@/lib/picture-book-english-level";
 import { pictureBookEditionOptions, type PictureBookEdition } from "@/lib/picture-book-editions";
 import { PICTURE_BOOK_COVER_PAUSE_MS, pictureBookDefaultAutoTurn, pictureBookSilentPlayToggle, pictureBookAfterPage, pictureBookAlbumEntries, pictureBookFullscreenZones, pictureBookSilentPageDuration, pictureBookSpreadTurn, type PictureBookAlbumEntry, type PictureBookLoopMode } from "@/lib/picture-book-player-controls";
@@ -21,7 +21,8 @@ import type { CoursePageResult } from "@/lib/course-types";
 import styles from "./picture-book-player.module.css";
 
 type Page = { position: number; caption: string; narration: string; imageUrl: string | null; audioUrl: string | null; publicImageUrl?: string; publicAudioUrl?: string; translations?: PictureBookTranslation[]; textInImage?: boolean; playbackLayout?: "hidden"; textLayout?: PictureBookTextLayout };
-type Book = { id: string; title: string; titleTranslations?: Array<{ language: string; title: string }>; style: string; aspectRatio: string; englishLevel?: number | null; isSpread?: boolean; publicMediaBaseUrl?: string; source?: { name?: string; iconUrl?: string; url?: string; statement?: string }; editions?: PictureBookEdition[]; pages: Page[] };
+type Book = { id: string; title: string; titleTranslations?: Array<{ language: string; title: string }>; style: string; aspectRatio: string; englishLevel?: number | null; isSpread?: boolean; publicMediaBaseUrl?: string; source?: { name?: string; iconUrl?: string; url?: string; statement?: string }; editions?: PictureBookEdition[]; pages: Page[]; download?: { version: string; source: "library" | "course" } };
+type DownloadFormat = "pdf" | "mp4";
 type PageTurn = { from: number; to: number; direction: "forward" | "backward" };
 const layouts = [
   { value: "subtitle", label: "底部字幕", icon: Captions },
@@ -65,6 +66,8 @@ export function PictureBookPlayer({ bookId, courseId, courseRevisionItemId, lear
   const sourceId = useId();
   const [fullscreenAvailable, setFullscreenAvailable] = useState(false);
   const [viewError, setViewError] = useState("");
+  const [downloading, setDownloading] = useState<DownloadFormat | null>(null);
+  const [downloadError, setDownloadError] = useState<{ message: string; membership?: boolean } | null>(null);
   const [zones, setZones] = useState({ controls: false, close: false, previous: false, next: false });
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const pageTurnRef = useRef<PageTurn | null>(null);
@@ -117,7 +120,7 @@ export function PictureBookPlayer({ bookId, courseId, courseRevisionItemId, lear
         const defaultAutoTurn = pictureBookDefaultAutoTurn(result.data.pages);
         setAutoTurn(defaultAutoTurn);
         setRunning(defaultAutoTurn);
-        const languages = [...pictureBookAvailableLanguages(result.data.pages), ...result.data.pages.flatMap(item => item.textLayout?.enabled ? item.textLayout.versions.filter(version => version.language !== "original").map(version => version.language) : [])];
+        const { languages } = pictureBookDownloadOptions(result.data.pages, "original");
         const chineseEdition = result.data.id !== activeBookId && /^(storyweaver|bookdash)-cn-/.test(activeBookId) && result.data.titleTranslations?.some(item => item.language === "zh-CN");
         setLanguage(current => current === "original" && chineseEdition ? "zh-CN" : pictureBookInitialLanguage(current, languages));
         setBook(result.data);
@@ -131,7 +134,7 @@ export function PictureBookPlayer({ bookId, courseId, courseRevisionItemId, lear
   const pages = book?.pages ?? [];
   const page = pages[index];
   const strictLanguages = pages.some(item => item.textLayout?.enabled);
-  const availableLanguages = [...new Set([...pictureBookAvailableLanguages(pages), ...pages.flatMap(item => item.textLayout?.enabled ? item.textLayout.versions.filter(version => version.language !== "original").map(version => version.language) : [])])];
+  const { languages: availableLanguages, hasAudio } = pictureBookDownloadOptions(pages, language);
   const originalLanguage = book?.editions?.find(item => item.current)?.language;
   const activeTitle = book ? pictureBookTitleForLanguage(book, language) : "";
   const editionOptions = pictureBookEditionOptions(book?.editions ?? []);
@@ -212,7 +215,7 @@ export function PictureBookPlayer({ bookId, courseId, courseRevisionItemId, lear
     if (next && "album" in next) {
       const selected = album[next.album]!;
       if (selected.bookId === activeBookId && selected.revisionItemId === activeRevisionItemId) { goTo(0); return; }
-      setBook(null); setError(""); setAudioError(""); setAudioRetry(0); setIndex(0);
+      setBook(null); setDownloadError(null); setError(""); setAudioError(""); setAudioRetry(0); setIndex(0);
       setLanguage("original");
       setEntry(selected);
       window.history.replaceState(window.history.state, "", selected.href);
@@ -286,15 +289,48 @@ export function PictureBookPlayer({ bookId, courseId, courseRevisionItemId, lear
     else router.replace(returnHref);
   }
 
+  async function downloadBook(format: DownloadFormat) {
+    if (!book?.download || downloading) return;
+    setDownloading(format);
+    setDownloadError(null);
+    try {
+      const query = new URLSearchParams({ ...book.download, language });
+      const response = await fetch(`/api/picture-books/${encodeURIComponent(book.id)}/download/${format}?${query}`, {
+        credentials: "include", cache: "no-store"
+      });
+      if (response.status === 401) {
+        router.push(`/login?next=${encodeURIComponent(location.pathname + location.search)}`);
+        return;
+      }
+      if (!response.ok) {
+        const result = await response.json() as { message?: string; code?: number };
+        setDownloadError({ message: result.message || "下载失败，请稍后重试", membership: result.code === 40302 });
+        return;
+      }
+      const file = await response.blob();
+      if (!file.size || file.type !== (format === "pdf" ? "application/pdf" : "video/mp4")) throw new Error();
+      const url = URL.createObjectURL(file);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${activeTitle}-${language === "original" ? "原文" : pictureBookLanguageName(language)}.${format}`;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 60000);
+    } catch {
+      setDownloadError({ message: "下载失败，请稍后重试" });
+    } finally {
+      setDownloading(null);
+    }
+  }
+
   return (
-    <main ref={playerRef} className={`${styles.player} text-foreground`} data-public-theme="default" data-controls={zones.controls || volumeOpen || Boolean(audioError || viewError)} data-close={zones.close} data-previous={zones.previous} data-next={zones.next} onPointerMove={event => { if (fullscreen) { const rect = event.currentTarget.getBoundingClientRect(); const nextZones = pictureBookFullscreenZones(event.clientX - rect.left, event.clientY - rect.top, rect.width, rect.height); setZones(nextZones); if (!nextZones.controls && !volumeRef.current?.contains(event.target as Node)) setVolumeOpen(false); } }} onPointerLeave={() => { setZones({ controls: false, close: false, previous: false, next: false }); setVolumeOpen(false); }} style={{ "--image-ratio": imageRatio } as CSSProperties}>
+    <main ref={playerRef} className={`${styles.player} text-foreground`} data-public-theme="default" data-controls={zones.controls || volumeOpen || Boolean(audioError || viewError || downloadError || downloading)} data-close={zones.close} data-previous={zones.previous} data-next={zones.next} onPointerMove={event => { if (fullscreen) { const rect = event.currentTarget.getBoundingClientRect(); const nextZones = pictureBookFullscreenZones(event.clientX - rect.left, event.clientY - rect.top, rect.width, rect.height); setZones(nextZones); if (!nextZones.controls && !volumeRef.current?.contains(event.target as Node)) setVolumeOpen(false); } }} onPointerLeave={() => { setZones({ controls: false, close: false, previous: false, next: false }); setVolumeOpen(false); }} style={{ "--image-ratio": imageRatio } as CSSProperties}>
       <header className={styles.header}>
         <Link className={styles.back} href={returnHref}><ArrowLeft className="size-5" /><span>{courseId ? "返回资源" : "返回绘本"}</span></Link>
         <h1 className="truncate text-base font-semibold sm:text-xl">{activeTitle || "绘本播放"}</h1>
         <div className={styles.headerTools}>
         {pictureBookEnglishLevelLabel(book?.englishLevel) ? <span className="text-sm">{pictureBookEnglishLevelLabel(book?.englishLevel)}</span> : null}
         {editionOptions.length ? <select aria-label="绘本语种" className={styles.editionSelect} value={editionOptions.find(item => item.current)?.id} onChange={event => { const target = editionOptions.find(item => item.id === event.target.value); if (target && !target.current) window.location.assign(target.href); }}>{editionOptions.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}</select> : null}
-        {availableLanguages.length ? <select aria-label="阅读语言" className={styles.editionSelect} value={language} onChange={event => { audioRef.current?.pause(); setPlaying(false); setCoverNarrationEnded(false); setLanguage(event.target.value); }}><option value="original">{pictureBookOriginalLabel(activeBookId, originalLanguage)}</option>{availableLanguages.map(code => <option key={code} value={code}>{pictureBookLanguageName(code)}</option>)}</select> : null}
+        {availableLanguages.length ? <select aria-label="阅读语言" className={styles.editionSelect} value={language} onChange={event => { audioRef.current?.pause(); setPlaying(false); setCoverNarrationEnded(false); setDownloadError(null); setLanguage(event.target.value); }}><option value="original">{pictureBookOriginalLabel(activeBookId, originalLanguage)}</option>{availableLanguages.map(code => <option key={code} value={code}>{pictureBookLanguageName(code)}</option>)}</select> : null}
         {book?.source?.name ? <div className={styles.source}>
           {book.source.url ? <a className={styles.sourceLink} href={book.source.url} target="_blank" rel="noopener noreferrer" aria-describedby={book.source.statement ? sourceId : undefined}>{book.source.iconUrl ? <img src={book.source.iconUrl} alt={book.source.name} /> : book.source.name}</a> : <span className={styles.sourceLink} tabIndex={0} aria-describedby={book.source.statement ? sourceId : undefined}>{book.source.iconUrl ? <img src={book.source.iconUrl} alt={book.source.name} /> : book.source.name}</span>}
           {book.source.statement ? <><button type="button" className={styles.sourceInfo} aria-label="查看来源声明" aria-expanded={sourceOpen} aria-controls={sourceId} onClick={() => setSourceOpen(!sourceOpen)}><Info size={18} /></button><div id={sourceId} role="region" aria-label="来源声明" className={styles.sourceTooltip} data-open={sourceOpen}><PictureBookSourceStatement text={book.source.statement} /></div></> : null}
@@ -349,7 +385,11 @@ export function PictureBookPlayer({ bookId, courseId, courseRevisionItemId, lear
           })}
           {strictLanguages && language !== "original" && !activeCaption ? <p role="status" className="text-center text-sm text-muted-foreground">本页暂无该语言文字</p> : null}
           <footer className={styles.footer}>
-            {audioError || viewError ? <div role="alert" className={styles.feedback}>{audioError || viewError}{audioError ? <button className="ml-2 underline" onClick={() => { setAudioError(""); setRunning(true); setAudioRetry(audioRetry + 1); }} type="button">重试加载</button> : null}</div> : null}
+            {downloadError ? <div role="alert" className={styles.feedback}>
+              {downloadError.message}
+              {downloadError.membership ? <Link href="/pricing" className="ml-2 underline">查看会员</Link> : null}
+              <button type="button" className="ml-2 align-middle" aria-label="关闭下载提示" onClick={() => setDownloadError(null)}><X className="size-4" /></button>
+            </div> : audioError || viewError ? <div role="alert" className={styles.feedback}>{audioError || viewError}{audioError ? <button className="ml-2 underline" onClick={() => { setAudioError(""); setRunning(true); setAudioRetry(audioRetry + 1); }} type="button">重试加载</button> : null}</div> : null}
             <nav aria-label="绘本播放控制" className={styles.toolbar}>
               <button title="上一页" aria-label="上一页" disabled={index === 0 || Boolean(pageTurn)} onClick={() => turnTo(index - 1)} type="button"><SkipBack /></button>
               <button title={playing || running ? "暂停播放" : "播放绘本"} aria-label={playing || running ? "暂停播放" : "播放绘本"} className={styles.play} onClick={toggleAudio} type="button">{playing || running ? <Pause fill="currentColor" /> : <Play fill="currentColor" />}</button>
@@ -360,9 +400,19 @@ export function PictureBookPlayer({ bookId, courseId, courseRevisionItemId, lear
                 <button title="调节音量" aria-label="调节音量" aria-expanded={volumeOpen} aria-controls={volumeId} onClick={() => setVolumeOpen(!volumeOpen)} type="button">{volume === 0 ? <VolumeX /> : <Volume2 />}</button>
                 {volumeOpen ? <div id={volumeId} className={styles.volumePopover}><input aria-label="音量" aria-valuetext={volume === 0 ? "静音" : `${Math.round(volume * 100)}%`} type="range" min="0" max="1" step="0.01" value={volume} onChange={event => setVolume(Number(event.target.value))} /><span>{Math.round(volume * 100)}%</span></div> : null}
               </div>
-              <select aria-label="跳转页面" title="跳转页面" className={styles.pageSelect} value={index} disabled={Boolean(pageTurn)} onChange={event => turnTo(Number(event.target.value))}>
-                {pages.map((item, pageIndex) => <option key={item.position} value={pageIndex}>{hasCover && pageIndex === 0 ? "封面" : pageIndex + 1 - Number(hasCover)} / {pages.length - Number(hasCover)}</option>)}
-              </select>
+              <div className={styles.pageActions}>
+                <select aria-label="跳转页面" title="跳转页面" className={styles.pageSelect} value={index} disabled={Boolean(pageTurn)} onChange={event => turnTo(Number(event.target.value))}>
+                  {pages.map((item, pageIndex) => <option key={item.position} value={pageIndex}>{hasCover && pageIndex === 0 ? "封面" : pageIndex + 1 - Number(hasCover)} / {pages.length - Number(hasCover)}</option>)}
+                </select>
+                {book?.download && (["pdf", "mp4"] as const).map(format => {
+                  if (format === "mp4" && !hasAudio) return null;
+                  const label = format === "pdf" ? "PDF" : "视频";
+                  return <button type="button" key={format} title={`下载${label}`} aria-label={`下载${label}`} className={styles.download}
+                    aria-busy={downloading === format} disabled={Boolean(downloading)} onClick={() => void downloadBook(format)}>
+                    {downloading === format ? <LoaderCircle className="animate-spin" /> : <Download />}{label}
+                  </button>;
+                })}
+              </div>
             </nav>
           </footer>
         </>
@@ -374,7 +424,7 @@ export function PictureBookPlayer({ bookId, courseId, courseRevisionItemId, lear
           {layouts.map(item => <button key={item.value} aria-pressed={!layoutEnabled && activeLayout === item.value} disabled={layoutEnabled || Boolean(book?.isSpread && item.value === "side")} title={book?.isSpread && item.value === "side" ? "跨页绘本不支持左文右图" : undefined} className={`flex flex-col items-center gap-3 rounded-xl border px-1 py-4 text-sm disabled:cursor-not-allowed disabled:opacity-40 ${!layoutEnabled && activeLayout === item.value ? "border-primary bg-primary/10 text-primary" : "border-transparent hover:bg-muted"}`} onClick={() => setLayout(pictureBookPlaybackLayout(item.value, book?.isSpread))} type="button"><item.icon className="size-7" />{item.label}</button>)}
         </div></fieldset>
         <div className="mt-4 rounded-2xl bg-background p-5"><label htmlFor="reader-playback-rate" className="mb-3 block text-sm font-semibold">语速</label><select id="reader-playback-rate" className="w-full rounded-xl border border-border bg-background p-3 text-sm" value={playbackRate} onChange={event => { const rate = Number(event.target.value); if (audioRef.current) audioRef.current.playbackRate = rate; setPlaybackRate(rate); }}>{playbackRates.map(rate => <option key={rate} value={rate}>{rate === 2 ? "2.0" : rate} 倍</option>)}</select></div>
-        {availableLanguages.length ? <div className="mt-4 rounded-2xl bg-background p-5"><label htmlFor="reader-language" className="mb-3 block text-sm font-semibold">图文与语音语言</label><select id="reader-language" className="w-full rounded-xl border border-border bg-background p-3 text-sm" value={language} onChange={event => { audioRef.current?.pause(); setPlaying(false); setCoverNarrationEnded(false); setLanguage(event.target.value); }}><option value="original">{pictureBookOriginalLabel(activeBookId)}</option>{availableLanguages.map(code => <option key={code} value={code}>{pictureBookLanguageName(code)}</option>)}</select></div> : null}
+        {availableLanguages.length ? <div className="mt-4 rounded-2xl bg-background p-5"><label htmlFor="reader-language" className="mb-3 block text-sm font-semibold">图文与语音语言</label><select id="reader-language" className="w-full rounded-xl border border-border bg-background p-3 text-sm" value={language} onChange={event => { audioRef.current?.pause(); setPlaying(false); setCoverNarrationEnded(false); setDownloadError(null); setLanguage(event.target.value); }}><option value="original">{pictureBookOriginalLabel(activeBookId)}</option>{availableLanguages.map(code => <option key={code} value={code}>{pictureBookLanguageName(code)}</option>)}</select></div> : null}
         {activeLayout === "subtitle" && availableLanguages.length > 0 ? <div className="mt-4 flex items-center justify-between rounded-2xl bg-background p-5"><span id="reader-bilingual-label" className="text-sm font-semibold">双语字幕</span><button role="switch" aria-labelledby="reader-bilingual-label" aria-checked={bilingualSubtitles} disabled={language === "original"} className={`h-6 w-11 rounded-full p-0.5 transition-colors disabled:opacity-40 ${bilingualSubtitles ? "bg-primary" : "bg-black/20"}`} onClick={() => setBilingualSubtitles(!bilingualSubtitles)} type="button"><span className={`block size-5 rounded-full bg-white transition-transform ${bilingualSubtitles ? "translate-x-5" : "translate-x-0"}`} /></button></div> : null}
         <div className="mt-4 flex items-center justify-between rounded-2xl bg-background p-5"><span id="reader-auto-turn-label" className="text-sm font-semibold">自动翻页</span><button role="switch" aria-labelledby="reader-auto-turn-label" aria-checked={autoTurn} className={`h-6 w-11 rounded-full p-0.5 transition-colors ${autoTurn ? "bg-primary" : "bg-black/20"}`} onClick={() => setAutoTurn(!autoTurn)} type="button"><span className={`block size-5 rounded-full bg-white transition-transform ${autoTurn ? "translate-x-5" : "translate-x-0"}`} /></button></div>
         <div className="mt-4 rounded-2xl bg-background p-5"><label htmlFor="reader-loop-mode" className="mb-3 block text-sm font-semibold">循环模式</label><select id="reader-loop-mode" className="w-full rounded-xl border border-border bg-background p-3 text-sm" value={loopMode} onChange={event => setLoopMode(event.target.value as PictureBookLoopMode)}><option value="none">不循环</option><option value="book">单本循环</option><option value="album" disabled={!albumAvailable}>多本循环{albumAvailable ? "" : "（从专辑进入后可用）"}</option></select></div>

@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { createReadStream, existsSync, mkdirSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, openAsBlob } from "node:fs";
+import { Readable } from "node:stream";
 import { rm, writeFile } from "node:fs/promises";
 import { basename, extname, join, resolve } from "node:path";
 import { HttpStatus, Injectable } from "@nestjs/common";
@@ -239,6 +240,62 @@ export class MediaService {
     const request = this.pictureBookStoredRequest(key);
     return this.downloadPictureBookMedia(request.url, request.headers, "语音", 20 * 1024 * 1024,
       ["audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/ogg", "audio/aac", "audio/mp4", "audio/webm"]);
+  }
+
+  async uploadPictureBookExport(key: string, path: string) {
+    const body = await openAsBlob(path);
+    const hash = createHash("sha256");
+    for await (const chunk of body.stream()) hash.update(chunk);
+    const response = await this.pictureBookExportRequest(key, body, hash.digest("hex"));
+    await response.body?.cancel();
+  }
+
+  async readPictureBookExport(key: string) {
+    const response = await this.pictureBookExportRequest(key);
+    const size = Number(response.headers.get("content-length"));
+    if (!response.body || !Number.isSafeInteger(size) || size < 1) {
+      await response.body?.cancel();
+      throw new AppException(50201, "绘本文件读取失败，请稍后重试", 502);
+    }
+    return { stream: Readable.fromWeb(response.body), size };
+  }
+
+  private async pictureBookExportRequest(key: string, body?: Blob, payloadHash = createHash("sha256").digest("hex")) {
+    const config = s3Config();
+    const endpoint = new URL(config.endpoint);
+    const secret = process.env.SECRET_ENCRYPTION_KEY?.trim();
+    if (!secret || secret.length < 32 || config.bucket !== "abeiai" || endpoint.protocol !== "https:" ||
+        !endpoint.hostname.endsWith(".r2.cloudflarestorage.com") || endpoint.pathname !== "/" || endpoint.search || endpoint.hash ||
+        !/^picture-book-exports\/v1\/[a-z0-9_-]+\/[a-zA-Z-]+\.(pdf|mp4)$/.test(key)) {
+      throw new AppException(50001, "绘本下载存储配置异常", 500);
+    }
+    // The media bucket also has a public hostname. SSE-C requires this server-only key on every read.
+    const encryptionKey = createHmac("sha256", secret).update(key).digest();
+    const url = new URL(endpoint);
+    if (!config.pathStyle) url.hostname = `${config.bucket}.${url.hostname}`;
+    url.pathname = config.pathStyle ? `/${config.bucket}/${key}` : `/${key}`;
+    const method = body ? "PUT" : "GET";
+    const message = "绘本文件传输失败，请稍后重试";
+    return retryMediaTransfer(async () => {
+      const amzDate = amzTimestamp(new Date());
+      const headers = {
+        host: url.host, "x-amz-date": amzDate, "x-amz-content-sha256": payloadHash,
+        "x-amz-server-side-encryption-customer-algorithm": "AES256",
+        "x-amz-server-side-encryption-customer-key": encryptionKey.toString("base64"),
+        "x-amz-server-side-encryption-customer-key-md5": createHash("md5").update(encryptionKey).digest("base64"),
+        ...(body ? { "content-type": key.endsWith(".pdf") ? "application/pdf" : "video/mp4", "cache-control": "private, no-store" } : {})
+      };
+      const authorization = signS3Request({ ...config, method, pathname: url.pathname, search: "", headers, payloadHash, amzDate });
+      const response = await fetch(url, {
+        method, headers: { ...headers, authorization }, body, redirect: "error", signal: AbortSignal.timeout(600_000)
+      });
+      if (!body && response.status === 404) {
+        await response.body?.cancel();
+        throw new AppException(40401, "绘本文件不存在", 404);
+      }
+      await assertMediaTransferResponse(response, message);
+      return response;
+    }, message);
   }
 
   private pictureBookStoredRequest(key: string) {

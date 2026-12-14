@@ -847,10 +847,27 @@ model PictureBook {
   revisionItems CourseRevisionItem[]
   materialPublication CourseMaterialPublication?
   submission PictureBookSubmission?
+  exports PictureBookExport[]
   edition PictureBookEdition?
 
   @@index([userId, updatedAt])
   @@map("picture_books")
+}
+
+model PictureBookExport {
+  id            String      @id @default(cuid())
+  pictureBookId String
+  snapshotHash  String
+  language      String
+  pdfKey        String?
+  videoKey      String?
+  runAt         DateTime?   @default(now())
+  attempts      Int         @default(0)
+  pictureBook   PictureBook @relation(fields: [pictureBookId], references: [id], onDelete: Cascade)
+
+  @@unique([pictureBookId, snapshotHash, language])
+  @@index([runAt])
+  @@map("picture_book_exports")
 }
 
 model PictureBookEdition {

@@ -1,3 +1,4 @@
+import { libraryExportVersion, submissionSnapshot, queuePictureBookExports } from "./picture-book-export.js";
 import { assertStandaloneSharingAllowed, publishedAlbumRevisionWhere } from "../courses/album-sharing.js";
 import { creatorAssetId, creatorAssetUrl, readCreatorAssetReference } from "../creator/creator-assets.service.js";
 import { randomUUID } from "node:crypto";
@@ -13,7 +14,7 @@ import { inspectImage } from "../media/image-inspection.js";
 import { readPictureBookDemoImage } from "./picture-book-demo-image.js";
 import { inspectPictureBookImage } from "./picture-book-image.js";
 import { AppException } from "../common/app-exception.js";
-import { hashCourseSnapshot, snapshotCourseMaterial } from "../courses/course-domain.js";
+import { hashCourseSnapshot } from "../courses/course-domain.js";
 import { playbackFromSnapshot } from "./picture-book-playback.js";
 import { publicPictureBookHref, resolvePublicPictureBookId } from "./picture-book-public-slug.js";
 import { withoutAutomaticTextLayoutMarker } from "./picture-book-layout-review.js";
@@ -37,11 +38,8 @@ export class PictureBookSubmissionService {
       const imported = await transaction.creatorWork.findFirst({ where: { resourceId: pictureBookId, userId, kind: "BOOK" } });
       const coverId = imported && typeof imported.input === "object" && imported.input && !Array.isArray(imported.input) ? imported.input.coverAssetId : null;
       const cover = typeof coverId === "string" ? await transaction.creatorAsset.findFirst({ where: { id: coverId, userId, kind: "IMAGE", status: "COMPLETED" } }) : null;
-      const pages = Array.isArray(book.pages) ? book.pages : [];
-      // Legacy readers use the first image as their cover, count it in pageCount, and number from 1.
-      const legacyPages = pages.length > 0 && pages.length === book.pageCount && pages.every((page, index) => page && typeof page === "object" && !Array.isArray(page) && page.position === index + 1);
-      const source = legacyPages ? { ...book, pages: pages.map((page, index) => ({ ...(page as Prisma.JsonObject), position: index })) } : book;
-      const snapshot = { ...snapshotCourseMaterial("PICTURE_BOOK", source), ...(cover ? { libraryCoverUrl: creatorAssetUrl(cover.id) } : {}) };
+      const { legacyPages, snapshot: content } = submissionSnapshot(book);
+      const snapshot = { ...content, ...(cover ? { libraryCoverUrl: creatorAssetUrl(cover.id) } : {}) };
       const playback = playbackFromSnapshot(book.id, snapshot);
       if (book.status !== "COMPLETED") throw new AppException(40001, "请先保存为作品后再公开分享", 400);
       if (!book.title.trim()) throw new AppException(40001, "请先填写绘本名称", 400);
@@ -86,11 +84,17 @@ export class PictureBookSubmissionService {
     if (source.iconUrl && !isWebUrl(source.iconUrl) && !/^\/(?:api\/media\/files|images)\/[a-zA-Z0-9_-]+\.(?:png|jpe?g|webp|gif)$/i.test(source.iconUrl)) throw new AppException(40001, "来源图标地址无效", 400);
     const row = await this.prisma.pictureBookSubmission.findUnique({ where: { id } });
     if (!row) throw new AppException(40401, "绘本公开分享不存在", 404);
-    const changed = await this.prisma.pictureBookSubmission.updateMany({ where: { id, updatedAt: date, status: row.status, publishedVersion: row.publishedVersion }, data: {
-      sourceInfo: source,
-      ...(row.status === "APPROVED" && row.publishedAt ? { publishedSourceInfo: source, publishedVersion: { increment: 1 } } : {})
-    } });
-    if (!changed.count) throw new AppException(40901, "绘本审核或发布状态已变化，请刷新后重试", 409);
+    await this.prisma.$transaction(async tx => {
+      const live = row.status === "APPROVED" && row.publishedAt;
+      const changed = await tx.pictureBookSubmission.updateMany({ where: { id, updatedAt: date, status: row.status, publishedVersion: row.publishedVersion }, data: {
+        sourceInfo: source,
+        ...(live ? { publishedSourceInfo: source, publishedVersion: { increment: 1 } } : {})
+      } });
+      if (!changed.count) throw new AppException(40901, "绘本审核或发布状态已变化，请刷新后重试", 409);
+      if (live && row.publishedHash && row.publishedSnapshot) {
+        await queuePictureBookExports(tx, row.pictureBookId, libraryExportVersion(row.publishedHash, row.publishedVersion + 1), row.publishedSnapshot);
+      }
+    });
     return this.review(id);
   }
 
@@ -167,6 +171,7 @@ ${JSON.stringify(titleData)}`,
       const changed = await tx.pictureBookSubmission.updateMany({ where: { id, status: "PENDING", snapshotHash: row.snapshotHash, updatedAt: date, ...(status === "APPROVED" ? { coverUrl: { not: null }, coverToken: null } : {}) }, data: { status, reviewedByAdminId: adminId, reviewedAt: new Date(), reviewNote: status === "REJECTED" ? reason!.trim() : null, coverToken: null, coverExpiresAt: null,
         ...(status === "APPROVED" ? { publishedSnapshot: row.snapshot as Prisma.InputJsonValue, publishedHash: row.snapshotHash, publishedCoverUrl: row.coverUrl, publishedSourceInfo: (row.sourceInfo ?? {}) as Prisma.InputJsonValue, publishedAt: new Date(), catalogSortAt: catalogSortAt ?? null, publishedVersion: { increment: 1 } } : {}) } });
       if (!changed.count) throw new AppException(40901, "公开分享状态已变化或封面尚未生成，请刷新后重试", 409);
+      if (status === "APPROVED") await queuePictureBookExports(tx, row.pictureBookId, libraryExportVersion(row.snapshotHash, row.publishedVersion + 1), row.snapshot);
     });
     return this.review(id);
   }
@@ -206,7 +211,7 @@ ${JSON.stringify(titleData)}`,
       select: { pictureBookId: true, language: true }, orderBy: { language: "asc" }
     }) : [];
     const editions = siblings.map(item => ({ id: item.pictureBookId, language: item.language, href: publicPictureBookHref(item.pictureBookId), current: item.pictureBookId === row.pictureBookId }));
-    return { ...book, editions, ...(row.publishedSourceInfo ? { source: row.publishedSourceInfo } : {}), ...(publicMediaBaseUrl ? { publicMediaBaseUrl } : {}), pages: book.pages.map(page => ({
+    return { ...book, editions, ...(row.publishedHash ? { download: { source: "library", version: libraryExportVersion(row.publishedHash, row.publishedVersion) } } : {}), ...(row.publishedSourceInfo ? { source: row.publishedSourceInfo } : {}), ...(publicMediaBaseUrl ? { publicMediaBaseUrl } : {}), pages: book.pages.map(page => ({
       ...page,
       imageUrl: page.imageUrl ? this.publicMediaUrl(page.imageUrl, publicMediaBaseUrl) ?? `/api/public/picture-books/${encodeURIComponent(row.pictureBookId)}/pages/${page.position}/image` : null,
       audioUrl: page.audioUrl ? this.publicMediaUrl(page.audioUrl, publicMediaBaseUrl, true) ?? `/api/public/picture-books/${encodeURIComponent(row.pictureBookId)}/pages/${page.position}/audio` : null,
@@ -269,7 +274,7 @@ ${JSON.stringify(titleData)}`,
     return creatorAssetId(url) ? readCreatorAssetReference(url) : this.media.readPictureBookStoredAudio(url);
   }
 
-  private async readImage(url: string, width?: number): Promise<{ buffer: Buffer; mimetype: string }> {
+  async readImage(url: string, width?: number): Promise<{ buffer: Buffer; mimetype: string }> {
     if (creatorAssetId(url)) return readCreatorAssetReference(url, false, width);
     if (!url.startsWith("/")) return this.media.readPictureBookStoredImage(url, width);
     const local = /^\/api\/media\/files\/([a-zA-Z0-9_-]+\.(?:png|jpe?g|webp))$/.exec(url);

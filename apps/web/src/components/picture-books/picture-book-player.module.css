@@ -63,7 +63,7 @@
 .previous { left: 12px; }
 .next { right: 12px; }
 .footer { position: sticky; bottom: 0; z-index: 20; display: flex; min-height: 100px; align-items: center; justify-content: center; background: #f0f1f6; padding: 14px 16px 24px; }
-.toolbar { display: flex; max-width: 100%; align-items: center; gap: 12px; border-radius: 999px; background: white; padding: 10px 26px; box-shadow: 0 3px 18px #25273714; }
+.toolbar { display: flex; max-width: 100%; flex-wrap: wrap; align-items: center; justify-content: center; gap: 12px; border-radius: 32px; background: white; padding: 10px 26px; box-shadow: 0 3px 18px #25273714; }
 .toolbar > button, .volume > button { display: flex; width: 40px; height: 40px; flex-shrink: 0; align-items: center; justify-content: center; border-radius: 50%; color: #93959c; }
 .toolbar > button:hover:not(:disabled), .volume > button:hover { background: #fff1e7; color: var(--primary); }
 .toolbar > button:disabled { opacity: .3; }
@@ -74,7 +74,7 @@
 .volumePopover input { width: 22px; height: 120px; writing-mode: vertical-lr; direction: rtl; accent-color: var(--primary); cursor: pointer; }
 .closePlayer { position: absolute; top: 20px; right: 20px; z-index: 30; display: flex; width: 44px; height: 44px; align-items: center; justify-content: center; border-radius: 50%; background: #171717b8; color: white; }
 .pageSelect { width: 102px; cursor: pointer; appearance: none; border: 0; border-radius: 8px; background: transparent; padding: 8px; text-align: center; font-size: 18px; font-variant-numeric: tabular-nums; }
-.feedback { position: absolute; bottom: 100%; max-width: calc(100% - 32px); border-radius: 10px; background: white; padding: 8px 14px; color: #b42318; font-size: 13px; box-shadow: 0 2px 10px #25273714; }
+.feedback { position: absolute; bottom: 100%; max-width: calc(100% - 32px); border-radius: 10px; background: white; padding: 8px 14px; color: #b42318; font-size: 0.875rem; box-shadow: 0 2px 10px #25273714; }
 .settings { margin: auto; width: calc(100% - 32px); max-width: 520px; max-height: 90dvh; overflow-y: auto; border: 0; border-radius: 22px; background: #f0f1f6; padding: 24px; color: var(--foreground); box-shadow: 0 12px 60px #0002; }
 .settings::backdrop { background: #10131b80; }
 .player button:focus-visible, .player select:focus-visible, .player input:focus-visible, .back:focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
@@ -102,8 +102,14 @@
   .toolbar { gap: 2px; padding: 8px 10px; }
   .toolbar > button, .volume > button { width: 34px; height: 36px; }
   .toolbar svg { width: 20px; height: 20px; }
+  .download { font-size: 1rem; }
   .pageSelect { width: 80px; padding: 6px; font-size: 15px; }
   .settings { padding: 20px; }
+}
+@media (max-width: 520px) {
+  .toolbar:has(.download) { max-width: min(100%, 316px); border-radius: 24px; }
+  .toolbar:has(.download) > button, .toolbar:has(.download) .volume > button { width: 40px; height: 40px; }
+  .pageActions:has(.download) { flex-basis: 100%; }
 }
 .player:fullscreen { --reader-height: 100dvh; position: relative; width: 100vw; height: 100dvh; min-height: 0; overflow: hidden; background: #000; }
 .player:fullscreen .header { display: none; }

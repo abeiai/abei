@@ -11,10 +11,12 @@ import { PictureBookSubmissionController, PublicPictureBooksController, AdminPic
 import { PictureBookSubmissionService } from "./picture-book-submission.service.js";
 import { PictureBookController } from "./picture-book.controller.js";
 import { PictureBookService } from "./picture-book.service.js";
+import { PictureBookDownloadController } from "./picture-book-download.controller.js";
+import { PictureBookExportWorker } from "./picture-book-export.worker.js";
 
 @Module({
   imports: [AdminAuthModule, AiModule, AudioModule, AuthModule, CoursesModule, MediaModule, ProfilesModule, SystemConfigModule],
-  controllers: [PictureBookController, PictureBookSubmissionController, PublicPictureBooksController, AdminPictureBookSubmissionsController],
-  providers: [PictureBookService, PictureBookSubmissionService]
+  controllers: [PictureBookController, PictureBookSubmissionController, PublicPictureBooksController, AdminPictureBookSubmissionsController, PictureBookDownloadController],
+  providers: [PictureBookService, PictureBookSubmissionService, PictureBookExportWorker]
 })
 export class PictureBookModule {}
