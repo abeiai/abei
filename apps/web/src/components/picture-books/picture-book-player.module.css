@@ -74,6 +74,11 @@
 .volumePopover input { width: 22px; height: 120px; writing-mode: vertical-lr; direction: rtl; accent-color: var(--primary); cursor: pointer; }
 .closePlayer { position: absolute; top: 20px; right: 20px; z-index: 30; display: flex; width: 44px; height: 44px; align-items: center; justify-content: center; border-radius: 50%; background: #171717b8; color: white; }
 .pageSelect { width: 102px; cursor: pointer; appearance: none; border: 0; border-radius: 8px; background: transparent; padding: 8px; text-align: center; font-size: 18px; font-variant-numeric: tabular-nums; }
+.pageActions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px; }
+.download { display: inline-flex; min-height: 40px; align-items: center; gap: 4px; padding: 0 10px; border-radius: 20px; color: #545763; font-size: 0.875rem; font-weight: 500; }
+.download svg { width: 18px; height: 18px; }
+.download:hover:not(:disabled) { background: #fff1e7; color: #a44309; }
+.download:disabled { opacity: .6; cursor: wait; }
 .feedback { position: absolute; bottom: 100%; max-width: calc(100% - 32px); border-radius: 10px; background: white; padding: 8px 14px; color: #b42318; font-size: 0.875rem; box-shadow: 0 2px 10px #25273714; }
 .settings { margin: auto; width: calc(100% - 32px); max-width: 520px; max-height: 90dvh; overflow-y: auto; border: 0; border-radius: 22px; background: #f0f1f6; padding: 24px; color: var(--foreground); box-shadow: 0 12px 60px #0002; }
 .settings::backdrop { background: #10131b80; }
